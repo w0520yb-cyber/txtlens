@@ -30,7 +30,7 @@
 
 | 平台 | 下载地址 |
 |---|---|
-| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.3.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.3.0.exe)** |
+| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.4.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.0.exe)** |
 | 全部平台 / 其他版本 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows 安装包暂未代码签名，首次运行 SmartScreen 可能拦截，点
@@ -65,6 +65,14 @@ TxtLens 把分段藏在内部：文件用 mmap 映射而不是全量加载，只
 - **Markdown 预览**——`.md` 文件自动进入渲染预览（`Ctrl+Shift+V`
   切回编辑）：标题、列表、引用、代码块、表格、链接；超大文件自动
   停留在编辑模式。
+- **原生锐利文字（GPUI，0.4.0 起）**——Windows 版用 GPUI + 系统字体
+  引擎渲染（Windows DirectWrite、macOS CoreText，与记事本同一引擎），
+  不再发虚发粗，中文 IME 组字候选框跟随光标。
+- **最近文件、查找替换、日志尾随**——空状态页与文件菜单最近列表；
+  `Ctrl+H` 替换/全部替换（一次撤销全还原，百万命中上限保护）；尾随模式
+  跟随日志追加（增量索引、轮转检测）。
+- **可自定义快捷键与设置持久化**——帮助→快捷键可改绑（带冲突检测）；
+  深色、字号、行号开关重启保留。
 - **苹果风格界面**——弱分隔线、胶囊标签、卡片弹窗、深色跟随系统、
   空状态页有「打开 / 新建」入口。没有示例数据，没有杂物。
 - **Windows 集成**——注册到 22 种文本扩展名的右键「打开方式」，不抢
@@ -121,20 +129,23 @@ python3 scripts/bench.py samples/big.log
 | `Ctrl+Shift+V` | 切换 Markdown 预览 |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 重置字号 |
 
-macOS 上把 `Ctrl` 换成 `Cmd`。
+macOS 上把 `Ctrl` 换成 `Cmd`。全部快捷键可在帮助→快捷键里自定义。
 
 ## 从源码构建
 
 需要 Rust stable：
 
 ```bash
-cargo build --release -p txtlens-app
+cargo build --release -p txtlens-gpui   # 正式版 GUI（Windows）
 cargo test --workspace
 ```
 
-Linux 构建需要 eframe/winit 的系统库与 OpenSSL（更新检查用系统原生
-TLS），见 [docs/PACKAGING.md](../docs/PACKAGING.md)。Windows 安装包用
-Inno Setup 6 编译 `packaging/windows/txtlens.iss`。
+Windows 上 GPUI 的着色器构建需要 Windows SDK 的 HLSL 编译器
+`fxc.exe`：装了 SDK 会自动找到，否则用 `GPUI_FXC_PATH` 指向一个
+`fxc.exe`。Linux 构建需要 eframe/winit 的系统库与 OpenSSL（更新检查用
+系统原生 TLS），见 [docs/PACKAGING.md](../docs/PACKAGING.md)。Windows
+安装包用 NSIS 编译 `packaging/windows/txtlens.nsi`
+（`makensis /INPUTCHARSET UTF8 packaging\windows\txtlens.nsi`）。
 
 ## 架构
 
@@ -142,8 +153,11 @@ Inno Setup 6 编译 `packaging/windows/txtlens.iss`。
 crates/
   txtlens-core/   # mmap 文档、编码探测、稀疏行索引、
                   # piece table 编辑、字节级搜索——零平台代码
-  txtlens-app/    # egui/eframe 界面：虚拟滚动、标签页、查找弹窗、
+  txtlens-gpui/   # GPUI 界面（0.4.0 起正式版）：原生 DirectWrite/
+                  # CoreText 文字、虚拟滚动、标签页、查找弹窗、
                   # Markdown 预览、检查更新
+  txtlens-app/    # legacy egui/eframe 界面，macOS/Linux 在 GPUI 真机
+                  # 验证前继续使用
 ```
 
 核心 crate 绝不把大文件全量读成 `String`/`Vec`，位置一律是原编码下的
@@ -152,10 +166,11 @@ crates/
 
 ## 路线图
 
-- [ ] 渲染迁移 GPUI（原生 DirectWrite/CoreText 文本），字体更锐利
-      ——原型已验证
-- [ ] 空状态页最近文件
-- [ ] 设置持久化（主题、字号、行号）
+- [x] 渲染迁移 GPUI（原生 DirectWrite/CoreText 文本），字体更锐利
+      ——0.4.0 已作为 Windows 正式版发布
+- [x] 空状态页最近文件
+- [x] 设置持久化（主题、字号、行号）
+- [ ] GPUI 在 macOS/Linux 真机验证后切换那两平台构建
 - [ ] 百万字符单行的分段渲染
 - [ ] Windows 安装包签名 / macOS 公证
 

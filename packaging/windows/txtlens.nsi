@@ -3,10 +3,11 @@
 ; Per-user install: no administrator rights needed, installs to
 ; %LOCALAPPDATA%\Programs\TxtLens. Silent install: TxtLens-Setup-x.y.z.exe /S
 ;
-; Build (from repo root, after cargo build --release -p txtlens-app):
-;   makensis packaging\windows\txtlens.nsi
+; Build (from repo root, after cargo build --release -p txtlens-gpui):
+;   makensis /INPUTCHARSET UTF8 packaging\windows\txtlens.nsi
 ; Override version / source exe:
-;   makensis /DAPP_VERSION=1.2.3 /DSOURCE_EXE=C:\path\txtlens-app.exe packaging\windows\txtlens.nsi
+;   makensis /INPUTCHARSET UTF8 /DAPP_VERSION=1.2.3 /DSOURCE_EXE=C:\path\txtlens-gpui.exe packaging\windows\txtlens.nsi
+; Since 0.4.0 the shipped exe is the GPUI build, installed as TxtLens.exe.
 ; Output: packaging\windows\output\TxtLens-Setup-<version>.exe
 ;
 ; Branding assets (regenerate with make_nsis_assets.py):
@@ -19,12 +20,12 @@ Unicode True
 
 !define APP_NAME "TxtLens"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.0"
+  !define APP_VERSION "0.4.0"
 !endif
 !define APP_PUBLISHER "TxtLens Contributors"
 !define APP_EXE "TxtLens.exe"
 !ifndef SOURCE_EXE
-  !define SOURCE_EXE "..\..\target\release\txtlens-app.exe"
+  !define SOURCE_EXE "..\..\target\release\txtlens-gpui.exe"
 !endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\TxtLens"
 

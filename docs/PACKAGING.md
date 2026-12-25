@@ -1,7 +1,8 @@
 # TxtLens 打包与发布说明
 
-定位：Windows 先行、macOS 紧随、Linux 顺带。技术栈 egui/eframe + txtlens-core，
-单二进制、无 WebView。本文只说明构建与打包；正式发布（GitHub Release、签名、
+定位：Windows 先行、macOS 紧随、Linux 顺带。技术栈 GPUI + txtlens-core
+（0.4.0 起 Windows 正式版；egui 版 `txtlens-app` 标注 legacy，macOS/Linux
+在 GPUI 真机验证前继续用它构建），单二进制、无 WebView。本文只说明构建与打包；正式发布（GitHub Release、签名、
 公证）需发起人确认并用其账号处理，agent 不得自行发布。
 
 ## 本地构建
@@ -12,7 +13,8 @@
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
-cargo build --release -p txtlens-app   # 产物 target/release/txtlens-app(.exe)
+cargo build --release -p txtlens-gpui  # 正式版，产物 target/release/txtlens-gpui(.exe)
+# legacy egui 版：cargo build --release -p txtlens-app
 ```
 
 Linux 额外需要系统库（eframe/egui 0.29 + winit/glow）：
@@ -24,14 +26,21 @@ sudo apt-get install -y pkg-config libxcb-render0-dev libxcb-shape0-dev \
 ```
 
 Windows 需要 MSVC 构建工具（rustup 默认 host 工具链会提示安装）；
-macOS 需要 Xcode Command Line Tools。
+macOS 需要 Xcode Command Line Tools。GPUI 的 D3D11 着色器构建还需要
+Windows SDK 的 HLSL 编译器 `fxc.exe`：装了 Windows SDK 时构建脚本自动
+在 SDK 目录里找；找不到时设环境变量 `GPUI_FXC_PATH` 指向任意
+`fxc.exe`（GitHub windows-latest runner 自带 SDK，release.yml 会定位
+`Windows Kits\10\bin\*\x64\fxc.exe` 并写入 `GPUI_FXC_PATH`）。
+GNU 工具链（`stable-x86_64-pc-windows-gnu`）同样可构建，只需 windres
+（rustup GNU self-contained 自带）+ `GPUI_FXC_PATH`。
 
 ## CI 与发布构建（GitHub Actions）
 
 - `.github/workflows/ci.yml`：push / PR 触发，windows/macos/ubuntu 三平台
   矩阵跑 fmt --check、clippy -D warnings、cargo test --workspace，带 cargo 缓存。
 - `.github/workflows/release.yml`：手动触发（workflow_dispatch）或推送 `v*`
-  标签触发，三平台 `cargo build --release -p txtlens-app` 后打包并上传
+  标签触发，Windows `cargo build --release -p txtlens-gpui`、macOS/Linux
+  `cargo build --release -p txtlens-app`（legacy）后打包并上传
   Actions artifact。它**不**创建 GitHub Release、**不**签名、**不**公证。
 
 ## 三平台产物形态
@@ -98,7 +107,7 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
 ## 版本号策略
 
 - 遵循语义化版本 `MAJOR.MINOR.PATCH`，标签写 `vX.Y.Z`。
-- `crates/txtlens-app/Cargo.toml` 与 `crates/txtlens-core/Cargo.toml` 的
+- 三个 crate（`txtlens-core`/`txtlens-gpui`/`txtlens-app`）`Cargo.toml` 的
   `version` 与标签保持一致，发布前由负责人统一 bump 并更新 CHANGELOG（待建）。
 - 0.x 阶段允许破坏性变更，但要在 Release 说明里写清。
 - macOS Info.plist 中的 `CFBundleShortVersionString` 目前在 release.yml 里
@@ -138,12 +147,13 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
   （welcome.bmp 164x314、header.bmp 150x57），由
   `packaging/windows/make_nsis_assets.py` 从横幅原图 + 图标生成（需 Pillow）。
 - 安装 NSIS：`winget install NSIS.NSIS` 或 `choco install nsis`。
-- 构建（仓库根目录，先 `cargo build --release -p txtlens-app`）：
+- 构建（仓库根目录，先 `cargo build --release -p txtlens-gpui`；源 exe
+  默认 `target\release\txtlens-gpui.exe`，安装后名为 `TxtLens.exe`）：
 
 ```powershell
-makensis packaging\windows\txtlens.nsi
-# 覆盖版本/源 exe：
-makensis /DAPP_VERSION=0.3.0 /DSOURCE_EXE=C:\path\txtlens-app.exe packaging\windows\txtlens.nsi
+makensis /INPUTCHARSET UTF8 packaging\windows\txtlens.nsi
+# 覆盖版本/源 exe（脚本为 UTF-8 无 BOM，必须带 /INPUTCHARSET UTF8）：
+makensis /INPUTCHARSET UTF8 /DAPP_VERSION=0.4.0 /DSOURCE_EXE=C:\path\txtlens-gpui.exe packaging\windows\txtlens.nsi
 # 产物：packaging\windows\output\TxtLens-Setup-<版本>.exe
 ```
 

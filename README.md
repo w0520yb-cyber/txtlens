@@ -30,7 +30,7 @@
 
 | Platform | Download |
 |---|---|
-| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.3.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.3.0.exe)** |
+| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.4.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.0.exe)** |
 | All platforms / other versions | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > The Windows installer is not code-signed yet, so SmartScreen may warn on
@@ -69,6 +69,10 @@ You get one continuous, editable document — whether it is 2 KB or 2 GB.
 - **Markdown preview** — `.md` files open in a rendered preview
   automatically (`Ctrl+Shift+V` toggles back to editing): headings, lists,
   quotes, code blocks, tables and links. Oversized files stay in edit mode.
+- **Native, razor-sharp text (GPUI, since 0.4.0)** — the Windows build
+  renders with GPUI on the OS font engine (DirectWrite on Windows,
+  CoreText on macOS), the same engine as Notepad: no more blurry,
+  over-bold glyphs, and CJK IME composition follows the caret.
 - **Clean, Apple-inspired UI** — hairline separators, capsule tabs, card
   dialogs, dark mode following the system, and a friendly empty-state page
   with Open / New entry points. No demo data, no clutter.
@@ -143,14 +147,17 @@ On macOS, use `Cmd` instead of `Ctrl`. All shortcuts are customizable via Help �
 Requires Rust stable:
 
 ```bash
-cargo build --release -p txtlens-app
+cargo build --release -p txtlens-gpui   # official GUI (Windows)
 cargo test --workspace
 ```
 
-Linux builds need the usual eframe/winit system libraries and OpenSSL
-(the update check uses the system native TLS); see
-[docs/PACKAGING.md](docs/PACKAGING.md). The Windows installer is built with
-Inno Setup 6 from `packaging/windows/txtlens.iss`.
+On Windows, GPUI's shader build needs the Windows SDK HLSL compiler
+(`fxc.exe`): with the SDK installed it is found automatically, otherwise
+point `GPUI_FXC_PATH` at an `fxc.exe`. Linux builds need the usual
+eframe/winit system libraries and OpenSSL (the update check uses the
+system native TLS); see [docs/PACKAGING.md](docs/PACKAGING.md). The
+Windows installer is built with NSIS from `packaging/windows/txtlens.nsi`
+(`makensis /INPUTCHARSET UTF8 packaging\windows\txtlens.nsi`).
 
 ## Architecture
 
@@ -158,8 +165,11 @@ Inno Setup 6 from `packaging/windows/txtlens.iss`.
 crates/
   txtlens-core/   # mmap document, encoding detection, sparse line index,
                   # piece-table editing, byte-level search — zero platform code
-  txtlens-app/    # egui/eframe GUI: virtual scrolling, tabs, find popup,
+  txtlens-gpui/   # GPUI GUI (official since 0.4.0): native DirectWrite/
+                  # CoreText text, virtual scrolling, tabs, find popup,
                   # Markdown preview, update check
+  txtlens-app/    # legacy egui/eframe GUI, kept for macOS/Linux until
+                  # GPUI is verified on real devices there
 ```
 
 The core crate never reads a whole large file into a `String`/`Vec`;
@@ -169,10 +179,11 @@ thin app layer.
 
 ## Roadmap
 
-- [ ] Migrate rendering to GPUI (native DirectWrite/CoreText text) for
-      crisper fonts — prototype already validated
-- [ ] Recent files on the empty-state page
-- [ ] Persist settings (theme, font size, line numbers)
+- [x] Migrate rendering to GPUI (native DirectWrite/CoreText text) for
+      crisper fonts — shipped as the official Windows build in 0.4.0
+- [x] Recent files on the empty-state page
+- [x] Persist settings (theme, font size, line numbers)
+- [ ] Verify GPUI on real macOS/Linux devices and switch those builds too
 - [ ] Segmented rendering for single lines with millions of characters
 - [ ] Signed Windows installer / notarized macOS builds
 

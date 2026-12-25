@@ -66,7 +66,28 @@ jobs:
             echo "version=manual-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Build release binary
+      # Windows 正式版自 0.4.0 起用 GPUI（txtlens-gpui）；macOS/Linux 在
+      # GPUI 真机验证前继续用 legacy egui 版（txtlens-app）。
+      # GPUI 的 D3D11 着色器构建需要 Windows SDK 的 HLSL 编译器 fxc.exe：
+      # windows-latest runner 自带 Windows SDK，下一步定位 fxc.exe 并写入
+      # GPUI_FXC_PATH，gpui 构建脚本据此调用（本地无 SDK 时同样用该变量
+      # 指向任意 fxc.exe 即可）。
+      - name: Locate fxc.exe (Windows SDK, for GPUI shaders)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw "fxc.exe not found in Windows SDK; GPUI build needs it (or set GPUI_FXC_PATH)" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "GPUI_FXC_PATH=$($fxc.FullName)"
+
+      - name: Build release binary (Windows, GPUI)
+        if: runner.os == 'Windows'
+        run: cargo build --release -p txtlens-gpui
+
+      - name: Build release binary (macOS/Linux, legacy egui)
+        if: runner.os != 'Windows'
         run: cargo build --release -p txtlens-app
 
       # ---- Windows：便携 zip，内含 TxtLens.exe ----
@@ -76,7 +97,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist/TxtLens
-          cp target/release/txtlens-app.exe dist/TxtLens/TxtLens.exe
+          cp target/release/txtlens-gpui.exe dist/TxtLens/TxtLens.exe
           cd dist && 7z a "txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.zip" TxtLens
 
       # ---- Windows：NSIS 品牌安装包（per-user，免管理员）----
@@ -93,7 +114,7 @@ jobs:
           if (-not $makensis) { throw "makensis.exe not found after choco install nsis" }
           $ver = "${{ steps.version.outputs.version }}" -replace '^v', ''
           New-Item -ItemType Directory -Force packaging\windows\output | Out-Null
-          & $makensis.Source "/DAPP_VERSION=$ver" packaging\windows\txtlens.nsi
+          & $makensis.Source /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" packaging\windows\txtlens.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item packaging\windows\output\TxtLens-Setup-*.exe dist\
 

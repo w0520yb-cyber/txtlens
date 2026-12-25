@@ -2,6 +2,10 @@
 
 定位：像记事本一样简单，但大文件秒开、能搜、能改。规格见 docs/SPEC.md，计划见 docs/PLAN.md。
 
+GUI：`crates/txtlens-gpui` 为正式版（0.4.0 起，Windows 安装包来源）；
+`crates/txtlens-app`（egui）为 legacy，macOS/Linux 在 GPUI 真机验证前继续用它。
+新功能优先加 GPUI 版，egui 版只做必要修复。
+
 ## 命令
 
 - 测试：cargo test --workspace

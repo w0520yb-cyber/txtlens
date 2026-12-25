@@ -1,7 +1,8 @@
 # TxtLens 检查更新与发版流程
 
 发起人要求：后续更新能弹提醒更新 / 检查更新，并且有版本号和更新内容。
-实现：`crates/txtlens-app/src/update.rs` + `app.rs` 对话框（里程碑 6）。
+实现：`crates/txtlens-gpui/src/update.rs`（0.4.0 起正式版；legacy egui 版
+`crates/txtlens-app/src/update.rs` 同逻辑，两版清单格式与配置路径一致）。
 
 ## 用户端行为
 
@@ -64,14 +65,15 @@
 
 ## 发版流程（每次更新照此走）
 
-1. **改版本号**：`crates/txtlens-app/Cargo.toml` 与
-   `crates/txtlens-core/Cargo.toml` 的 `version` 同步 bump
-   （语义化版本；`packaging/windows/txtlens.iss` 的 AppVersion、
+1. **改版本号**：三个 crate 的 `Cargo.toml` `version` 同步 bump
+   （语义化版本；`packaging/windows/txtlens.nsi` 的 APP_VERSION 默认值、
    release.yml 里 macOS Info.plist 版本按 PACKAGING.md 同步）。
 2. **写更新日志**：在 `CHANGELOG.md` 顶部加新版本条目（日期 + 更新内容）。
-3. **构建安装包**：Windows 上 `cargo build --release -p txtlens-app` 后用
-   Inno Setup 编译 `packaging/windows/txtlens.iss`（见 PACKAGING.md），
-   得到 `TxtLens-Setup-<版本>.exe`；便携版同理打包。
+3. **构建安装包**：Windows 上 `cargo build --release -p txtlens-gpui`
+   （需 Windows SDK 的 `fxc.exe` 或 `GPUI_FXC_PATH`，见 PACKAGING.md）
+   后用 NSIS 编译 `packaging/windows/txtlens.nsi`
+   （`makensis /INPUTCHARSET UTF8 ...`），得到
+   `TxtLens-Setup-<版本>.exe`；便携版同理打包。
 4. **更新清单**：改 `packaging/update/latest.json`：`version` 新版本号、
    `notes` 填 CHANGELOG 本版条目（多行用 `\n`）、`download_url` 指向
    新安装包地址、`published_at` 发版日期；安装包构建完成后计算其
