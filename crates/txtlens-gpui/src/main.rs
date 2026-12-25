@@ -60,6 +60,38 @@ struct Editor {
     find_hits: Vec<SearchHit>,
     find_current: usize,
     caret_bounds: Rc<Cell<Bounds<Pixels>>>,
+    dialog_open: bool,
+}
+
+/// Append a line to the crash/diagnostic log in the temp directory.
+fn log_line(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("txtlens-gpui.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{:?}] {msg}", std::time::SystemTime::now());
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic".into());
+        log_line(&format!("PANIC at {location}: {payload}"));
+        default_hook(info);
+    }));
 }
 
 impl Editor {
@@ -327,9 +359,55 @@ impl Editor {
     }
 
     fn open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            self.open_path(path, cx);
+        if self.dialog_open {
+            return;
         }
+        self.dialog_open = true;
+        self.status_msg = "正在打开文件选择…".into();
+        cx.notify();
+        // The native dialog must NOT run synchronously inside a GPUI action
+        // callback: on Windows rfd's modal IFileDialog pumps messages, which
+        // re-enters GPUI while this entity is mutably borrowed (panic/abort),
+        // and its CoInitializeEx/CoUninitialize pair unbalances the COM state
+        // GPUI set up on the UI thread. Run it on a dedicated thread (fresh
+        // STA) and hand the path back over a channel.
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| rfd::FileDialog::new().pick_file())
+                .map_err(|_| "文件对话框内部错误".to_string());
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err("文件对话框线程异常退出".to_string());
+                    }
+                }
+            };
+            let _ = this.update(cx, |this: &mut Editor, cx| {
+                this.dialog_open = false;
+                match result {
+                    Ok(Some(path)) => this.open_path(path, cx),
+                    Ok(None) => {
+                        this.status_msg = String::new();
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        log_line(&format!("open dialog failed: {e}"));
+                        this.status_msg = format!("打开失败：{e}");
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1176,6 +1254,8 @@ impl Render for Editor {
 }
 
 fn main() {
+    install_panic_hook();
+    log_line("txtlens-gpui started");
     let initial_path = std::env::args().nth(1).map(PathBuf::from);
     application().run(move |cx: &mut App| {
         cx.bind_keys([
@@ -1248,6 +1328,7 @@ fn main() {
                         find_hits: Vec::new(),
                         find_current: 0,
                         caret_bounds: Rc::new(Cell::new(Bounds::default())),
+                        dialog_open: false,
                     };
                     if let Some(path) = initial_path.clone() {
                         match Document::open(&path) {
