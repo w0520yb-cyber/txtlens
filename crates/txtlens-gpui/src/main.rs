@@ -16,8 +16,9 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Image,
     ImageFormat, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextRun,
-    TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    Style, TextRun, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 
 #[allow(dead_code)]
@@ -153,6 +154,7 @@ struct Palette {
     hit: u32,
     hit_current: u32,
     code_bg: u32,
+    error: u32,
 }
 fn palette(dark: bool) -> Palette {
     if dark {
@@ -172,6 +174,7 @@ fn palette(dark: bool) -> Palette {
             hit: 0x5C4D00,
             hit_current: 0xB58900,
             code_bg: 0x2C2C2E,
+            error: 0xFF453A,
         }
     } else {
         Palette {
@@ -190,6 +193,7 @@ fn palette(dark: bool) -> Palette {
             hit: 0xFFF3B0,
             hit_current: 0xFFD60A,
             code_bg: 0xF5F5F7,
+            error: 0xFF3B30,
         }
     }
 }
@@ -315,6 +319,8 @@ struct Editor {
     keybind_search: String,
     recording: Option<KbAction>,
     keybind_msg: String,
+    keybind_scroll: ScrollHandle,
+    update_scroll: ScrollHandle,
 }
 
 /// Append a line to the crash/diagnostic log in the temp directory.
@@ -2473,6 +2479,35 @@ impl Editor {
             .child(label)
     }
 
+    /// Dialog footer button: 32px tall, primary = system blue.
+    fn dialog_btn(
+        &self,
+        label: &'static str,
+        pal: Palette,
+        primary: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .h(px(32.))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .bg(rgb(if primary { pal.accent } else { pal.input_bg }))
+            .text_size(px(13.))
+            .text_color(rgb(if primary { 0xFFFFFF } else { pal.text }))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.opacity(0.85))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e: &MouseDownEvent, window, cx| {
+                    f(this, window, cx);
+                }),
+            )
+            .child(label)
+    }
+
     fn modal_card(
         &self,
         pal: Palette,
@@ -2491,7 +2526,7 @@ impl Editor {
             .child(
                 div()
                     .w(px(width))
-                    .p(px(20.))
+                    .p(px(24.))
                     .rounded(px(16.))
                     .bg(rgb(pal.card))
                     .border_1()
@@ -2500,6 +2535,7 @@ impl Editor {
                     .child(
                         div()
                             .text_size(px(17.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(pal.text))
                             .child(title.to_string()),
                     )
@@ -2511,13 +2547,14 @@ impl Editor {
         let label = self.active_label();
         self.modal_card(
             pal,
-            360.,
+            400.,
             "未保存的修改",
             div()
                 .child(
                     div()
-                        .pt(px(10.))
+                        .pt(px(12.))
                         .text_size(px(13.))
+                        .line_height(px(19.5))
                         .text_color(rgb(pal.secondary))
                         .child(format!("「{label}」有未保存的修改，关闭前要保存吗？")),
                 )
@@ -2526,27 +2563,36 @@ impl Editor {
                         .flex()
                         .flex_row()
                         .justify_end()
-                        .gap(px(8.))
-                        .pt(px(18.))
-                        .child(self.small_btn("取消", pal, cx, |this, _w, cx| {
+                        .gap(px(10.))
+                        .mt(px(20.))
+                        .pt(px(16.))
+                        .border_t_1()
+                        .border_color(rgb(pal.border))
+                        .child(self.dialog_btn("取消", pal, false, cx, |this, _w, cx| {
                             this.confirm_close = None;
                             cx.notify();
                         }))
-                        .child(self.small_btn("放弃修改", pal, cx, |this, _w, cx| {
+                        .child(self.dialog_btn("放弃修改", pal, false, cx, |this, _w, cx| {
                             let idx = this.active;
                             this.close_tab_now(idx, cx);
                         }))
-                        .child(self.small_btn("保存并关闭", pal, cx, |this, window, cx| {
-                            if this.path.is_none() {
-                                this.save_as_dialog(cx);
-                            } else {
-                                this.save(&Save, window, cx);
-                                if !this.doc.as_ref().is_some_and(|d| d.is_dirty()) {
-                                    let idx = this.active;
-                                    this.close_tab_now(idx, cx);
+                        .child(self.dialog_btn(
+                            "保存并关闭",
+                            pal,
+                            true,
+                            cx,
+                            |this, window, cx| {
+                                if this.path.is_none() {
+                                    this.save_as_dialog(cx);
+                                } else {
+                                    this.save(&Save, window, cx);
+                                    if !this.doc.as_ref().is_some_and(|d| d.is_dirty()) {
+                                        let idx = this.active;
+                                        this.close_tab_now(idx, cx);
+                                    }
                                 }
-                            }
-                        })),
+                            },
+                        )),
                 ),
         )
     }
@@ -2558,7 +2604,7 @@ impl Editor {
         ));
         self.modal_card(
             pal,
-            360.,
+            400.,
             "关于 TxtLens",
             div()
                 .child(
@@ -2566,19 +2612,20 @@ impl Editor {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .pt(px(12.))
-                        .child(img(icon).w(px(64.)).h(px(64.)).rounded(px(14.)))
+                        .pt(px(20.))
+                        .child(img(icon).w(px(72.)).h(px(72.)).rounded(px(16.)))
                         .child(
                             div()
-                                .pt(px(10.))
-                                .text_size(px(14.))
+                                .pt(px(14.))
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(pal.text))
                                 .child(format!("TxtLens v{}", update::CURRENT_VERSION)),
                         )
                         .child(
                             div()
-                                .pt(px(4.))
-                                .text_size(px(12.))
+                                .pt(px(6.))
+                                .text_size(px(13.))
                                 .text_color(rgb(pal.secondary))
                                 .child("像记事本一样简单，大文件秒开、能搜、能改"),
                         )
@@ -2595,8 +2642,11 @@ impl Editor {
                         .flex()
                         .flex_row()
                         .justify_end()
+                        .mt(px(20.))
                         .pt(px(16.))
-                        .child(self.small_btn("关闭", pal, cx, |this, _w, cx| {
+                        .border_t_1()
+                        .border_color(rgb(pal.border))
+                        .child(self.dialog_btn("关闭", pal, false, cx, |this, _w, cx| {
                             this.about_open = false;
                             cx.notify();
                         })),
@@ -2608,6 +2658,7 @@ impl Editor {
         let search = self.keybind_search.to_lowercase();
         let mut rows: Vec<gpui::Div> = Vec::new();
         let mut last_group = "";
+        let mut first_group = true;
         for action in KbAction::ALL {
             if !search.is_empty()
                 && !action.label().to_lowercase().contains(&search)
@@ -2624,11 +2675,15 @@ impl Editor {
                 last_group = action.group();
                 rows.push(
                     div()
-                        .pt(px(10.))
+                        .mt(px(if first_group { 4. } else { 16. }))
+                        .pb(px(8.))
+                        .px(px(12.))
                         .text_size(px(12.))
-                        .text_color(rgb(pal.tertiary))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.secondary))
                         .child(last_group.to_string()),
                 );
+                first_group = false;
             }
             let recording = self.recording == Some(*action);
             let action = *action;
@@ -2637,9 +2692,9 @@ impl Editor {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(30.))
-                    .px(px(8.))
-                    .rounded(px(6.))
+                    .h(px(40.))
+                    .px(px(12.))
+                    .rounded(px(8.))
                     .hover(|s| s.bg(rgb(pal.input_bg)))
                     .child(
                         div()
@@ -2650,6 +2705,11 @@ impl Editor {
                     )
                     .child(
                         div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(rgb(pal.input_bg))
+                            .font_family("Cascadia Mono")
                             .text_size(px(12.))
                             .text_color(rgb(if recording { pal.accent } else { pal.secondary }))
                             .child(if recording {
@@ -2658,28 +2718,38 @@ impl Editor {
                                 self.settings.keybindings.primary_display(action)
                             }),
                     )
-                    .child(div().ml(px(10.)).child(self.small_btn(
-                        "修改",
-                        pal,
-                        cx,
-                        move |this, _w, cx| {
-                            this.recording = Some(action);
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        div()
+                            .ml(px(12.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .text_color(rgb(pal.secondary))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(rgb(pal.input_bg)).text_color(rgb(pal.text)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                    this.recording = Some(action);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("修改"),
+                    ),
             );
         }
         self.modal_card(
             pal,
-            520.,
+            560.,
             "快捷键",
             div()
                 .child(
                     div()
-                        .mt(px(12.))
-                        .h(px(32.))
-                        .px(px(10.))
-                        .rounded(px(8.))
+                        .mt(px(16.))
+                        .h(px(36.))
+                        .px(px(12.))
+                        .rounded(px(10.))
                         .bg(rgb(pal.input_bg))
                         .flex()
                         .items_center()
@@ -2698,18 +2768,34 @@ impl Editor {
                 .when(!self.keybind_msg.is_empty(), |d| {
                     d.child(
                         div()
-                            .pt(px(8.))
+                            .pt(px(10.))
+                            .px(px(12.))
                             .text_size(px(12.))
-                            .text_color(rgb(0xFF3B30))
+                            .text_color(rgb(pal.error))
                             .child(self.keybind_msg.clone()),
                     )
                 })
                 .child(
                     div()
-                        .max_h(px(420.))
-                        .overflow_hidden()
+                        .id("keybind-list")
+                        .mt(px(12.))
+                        .max_h(px((self.viewport_h - 300.).clamp(240., 440.)))
+                        .pr(px(4.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.keybind_scroll)
                         .flex()
                         .flex_col()
+                        .when(rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(24.))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(pal.tertiary))
+                                    .child("无匹配快捷键"),
+                            )
+                        })
                         .children(rows),
                 )
                 .child(
@@ -2717,14 +2803,17 @@ impl Editor {
                         .flex()
                         .flex_row()
                         .justify_end()
-                        .gap(px(8.))
-                        .pt(px(14.))
-                        .child(self.small_btn("恢复默认", pal, cx, |this, _w, cx| {
+                        .gap(px(10.))
+                        .mt(px(20.))
+                        .pt(px(16.))
+                        .border_t_1()
+                        .border_color(rgb(pal.border))
+                        .child(self.dialog_btn("恢复默认", pal, false, cx, |this, _w, cx| {
                             this.settings.keybindings.reset_defaults();
                             this.persist_settings();
                             cx.notify();
                         }))
-                        .child(self.small_btn("关闭", pal, cx, |this, _w, cx| {
+                        .child(self.dialog_btn("关闭", pal, true, cx, |this, _w, cx| {
                             this.keybind_open = false;
                             this.recording = None;
                             cx.notify();
@@ -2778,13 +2867,18 @@ impl Editor {
         };
         self.modal_card(
             pal,
-            420.,
+            440.,
             title,
             div()
                 .child(
                     div()
-                        .pt(px(10.))
+                        .id("update-notes")
+                        .mt(px(12.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.update_scroll)
                         .text_size(px(13.))
+                        .line_height(px(19.5))
                         .text_color(rgb(pal.secondary))
                         .child(body_text),
                 )
@@ -2793,28 +2887,43 @@ impl Editor {
                         .flex()
                         .flex_row()
                         .justify_end()
-                        .gap(px(8.))
-                        .pt(px(18.))
-                        .child(self.small_btn("稍后", pal, cx, |this, _w, cx| {
+                        .gap(px(10.))
+                        .mt(px(20.))
+                        .pt(px(16.))
+                        .border_t_1()
+                        .border_color(rgb(pal.border))
+                        .child(self.dialog_btn("稍后", pal, false, cx, |this, _w, cx| {
                             this.update_open = false;
                             cx.notify();
                         }))
                         .when(show_download, |d| {
-                            d.child(self.small_btn("下载更新", pal, cx, |this, _w, cx| {
-                                this.download_update(cx);
-                            }))
+                            d.child(self.dialog_btn(
+                                "下载更新",
+                                pal,
+                                true,
+                                cx,
+                                |this, _w, cx| {
+                                    this.download_update(cx);
+                                },
+                            ))
                         })
                         .when(show_install, |d| {
-                            d.child(self.small_btn("立即安装", pal, cx, |this, _w, cx| {
-                                if let UpdateUi::Downloaded(path) = &this.update_ui {
-                                    let path = path.clone();
-                                    match update::open_installer(&path) {
-                                        Ok(()) => this.update_open = false,
-                                        Err(e) => this.update_ui = UpdateUi::Failed(e),
+                            d.child(self.dialog_btn(
+                                "立即安装",
+                                pal,
+                                true,
+                                cx,
+                                |this, _w, cx| {
+                                    if let UpdateUi::Downloaded(path) = &this.update_ui {
+                                        let path = path.clone();
+                                        match update::open_installer(&path) {
+                                            Ok(()) => this.update_open = false,
+                                            Err(e) => this.update_ui = UpdateUi::Failed(e),
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }))
+                                },
+                            ))
                         }),
                 ),
         )
@@ -3615,6 +3724,8 @@ fn main() {
                         keybind_search: String::new(),
                         recording: None,
                         keybind_msg: String::new(),
+                        keybind_scroll: ScrollHandle::new(),
+                        update_scroll: ScrollHandle::new(),
                     };
                     for path in &initial_paths {
                         // open_in_tab needs Context; do the first inline,
