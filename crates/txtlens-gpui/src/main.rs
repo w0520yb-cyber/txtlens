@@ -46,6 +46,46 @@ fn toggle_menu(current: Option<usize>, clicked: usize) -> Option<usize> {
     }
 }
 
+/// What a single Esc press should do, highest priority first.
+/// Esc is a GPUI KeyBinding (action), and GPUI dispatches bound actions
+/// before `on_key_down` listeners, stopping propagation — so the action
+/// handler must own every layer; `handle_key_down` never sees Esc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeOutcome {
+    CancelRecording,
+    CloseKeybindDialog,
+    CloseModal,
+    CloseMenu,
+    ExitPreview,
+    CloseFind,
+    None,
+}
+
+fn escape_outcome(
+    recording: bool,
+    keybind_open: bool,
+    modal_open: bool,
+    menu_open: bool,
+    md_preview: bool,
+    find_open: bool,
+) -> EscapeOutcome {
+    if recording {
+        EscapeOutcome::CancelRecording
+    } else if keybind_open {
+        EscapeOutcome::CloseKeybindDialog
+    } else if modal_open {
+        EscapeOutcome::CloseModal
+    } else if menu_open {
+        EscapeOutcome::CloseMenu
+    } else if md_preview {
+        EscapeOutcome::ExitPreview
+    } else if find_open {
+        EscapeOutcome::CloseFind
+    } else {
+        EscapeOutcome::None
+    }
+}
+
 actions!(
     txtlens,
     [
@@ -739,6 +779,18 @@ impl Editor {
     // ---- actions ----
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        // Bound actions bypass handle_key_down, so guard modals here:
+        // otherwise Backspace edits the document behind the dialog.
+        if self.keybind_open {
+            if self.recording.is_none() {
+                self.keybind_search.pop();
+                cx.notify();
+            }
+            return;
+        }
+        if self.about_open || self.update_open || self.confirm_close.is_some() {
+            return;
+        }
         if self.find_open {
             if self.find_focus_replace {
                 self.replace_query.pop();
@@ -772,6 +824,14 @@ impl Editor {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keybind_open
+            || self.about_open
+            || self.update_open
+            || self.confirm_close.is_some()
+            || self.md_preview
+        {
+            return;
+        }
         if self.delete_selection() {
             cx.notify();
             return;
@@ -864,6 +924,14 @@ impl Editor {
     }
 
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keybind_open
+            || self.about_open
+            || self.update_open
+            || self.confirm_close.is_some()
+            || self.md_preview
+        {
+            return;
+        }
         if self.find_open {
             self.find_step(1, window, cx);
             return;
@@ -973,16 +1041,47 @@ impl Editor {
     }
 
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu_open.is_some() {
-            self.menu_open = None;
-            cx.notify();
-        } else if self.md_preview {
-            self.md_preview = false;
-            cx.notify();
-        } else if self.find_open {
-            self.find_open = false;
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+        // Esc arrives here (KeyBinding action), never in handle_key_down:
+        // GPUI dispatches bound actions first and stops propagation.
+        match escape_outcome(
+            self.recording.is_some(),
+            self.keybind_open,
+            self.about_open || self.update_open || self.confirm_close.is_some(),
+            self.menu_open.is_some(),
+            self.md_preview,
+            self.find_open,
+        ) {
+            EscapeOutcome::CancelRecording => {
+                // First Esc only cancels recording; dialog stays open.
+                self.recording = None;
+                self.keybind_msg = String::new();
+                cx.notify();
+            }
+            EscapeOutcome::CloseKeybindDialog => {
+                self.keybind_open = false;
+                self.recording = None;
+                cx.notify();
+            }
+            EscapeOutcome::CloseModal => {
+                self.about_open = false;
+                self.update_open = false;
+                self.confirm_close = None;
+                cx.notify();
+            }
+            EscapeOutcome::CloseMenu => {
+                self.menu_open = None;
+                cx.notify();
+            }
+            EscapeOutcome::ExitPreview => {
+                self.md_preview = false;
+                cx.notify();
+            }
+            EscapeOutcome::CloseFind => {
+                self.find_open = false;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            EscapeOutcome::None => {}
         }
     }
 
@@ -2489,8 +2588,8 @@ impl Editor {
         f: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
     ) -> impl IntoElement {
         div()
-            .h(px(32.))
-            .px(px(16.))
+            .h(px(36.))
+            .px(px(20.))
             .flex()
             .items_center()
             .rounded(px(8.))
@@ -2526,7 +2625,7 @@ impl Editor {
             .child(
                 div()
                     .w(px(width))
-                    .p(px(24.))
+                    .p(px(28.))
                     .rounded(px(16.))
                     .bg(rgb(pal.card))
                     .border_1()
@@ -2554,7 +2653,7 @@ impl Editor {
                     div()
                         .pt(px(12.))
                         .text_size(px(13.))
-                        .line_height(px(19.5))
+                        .line_height(px(22.))
                         .text_color(rgb(pal.secondary))
                         .child(format!("「{label}」有未保存的修改，关闭前要保存吗？")),
                 )
@@ -2675,8 +2774,8 @@ impl Editor {
                 last_group = action.group();
                 rows.push(
                     div()
-                        .mt(px(if first_group { 4. } else { 16. }))
-                        .pb(px(8.))
+                        .mt(px(if first_group { 8. } else { 20. }))
+                        .pb(px(10.))
                         .px(px(12.))
                         .text_size(px(12.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2692,10 +2791,22 @@ impl Editor {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(40.))
+                    .h(px(48.))
+                    .mb(px(4.))
                     .px(px(12.))
                     .rounded(px(8.))
                     .hover(|s| s.bg(rgb(pal.input_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                            // Clicking another row cancels recording.
+                            if this.recording.is_some() && this.recording != Some(action) {
+                                this.recording = None;
+                                this.keybind_msg = String::new();
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2731,7 +2842,12 @@ impl Editor {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                    // Don't let the row handler cancel what
+                                    // this click just started; switching rows
+                                    // replaces the previous recording.
+                                    cx.stop_propagation();
                                     this.recording = Some(action);
+                                    this.keybind_msg = String::new();
                                     cx.notify();
                                 }),
                             )
@@ -2741,7 +2857,7 @@ impl Editor {
         }
         self.modal_card(
             pal,
-            560.,
+            600.,
             "快捷键",
             div()
                 .child(
@@ -2809,6 +2925,8 @@ impl Editor {
                         .border_t_1()
                         .border_color(rgb(pal.border))
                         .child(self.dialog_btn("恢复默认", pal, false, cx, |this, _w, cx| {
+                            this.recording = None;
+                            this.keybind_msg = String::new();
                             this.settings.keybindings.reset_defaults();
                             this.persist_settings();
                             cx.notify();
@@ -2878,7 +2996,7 @@ impl Editor {
                         .overflow_y_scroll()
                         .track_scroll(&self.update_scroll)
                         .text_size(px(13.))
-                        .line_height(px(19.5))
+                        .line_height(px(22.))
                         .text_color(rgb(pal.secondary))
                         .child(body_text),
                 )
@@ -3835,7 +3953,50 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_drag_mode, toggle_menu, DragMode};
+    use super::{escape_outcome, next_drag_mode, toggle_menu, DragMode, EscapeOutcome};
+
+    #[test]
+    fn escape_cancels_recording_before_closing_dialog() {
+        // Recording + dialog open: first Esc only cancels recording.
+        assert_eq!(
+            escape_outcome(true, true, false, false, false, false),
+            EscapeOutcome::CancelRecording
+        );
+        // Second Esc (no longer recording) closes the dialog.
+        assert_eq!(
+            escape_outcome(false, true, false, false, false, false),
+            EscapeOutcome::CloseKeybindDialog
+        );
+        // Recording wins over every other layer too.
+        assert_eq!(
+            escape_outcome(true, true, true, true, true, true),
+            EscapeOutcome::CancelRecording
+        );
+    }
+
+    #[test]
+    fn escape_priority_layers() {
+        assert_eq!(
+            escape_outcome(false, false, true, true, true, true),
+            EscapeOutcome::CloseModal
+        );
+        assert_eq!(
+            escape_outcome(false, false, false, true, true, true),
+            EscapeOutcome::CloseMenu
+        );
+        assert_eq!(
+            escape_outcome(false, false, false, false, true, true),
+            EscapeOutcome::ExitPreview
+        );
+        assert_eq!(
+            escape_outcome(false, false, false, false, false, true),
+            EscapeOutcome::CloseFind
+        );
+        assert_eq!(
+            escape_outcome(false, false, false, false, false, false),
+            EscapeOutcome::None
+        );
+    }
 
     #[test]
     fn scrollbar_press_never_selects() {
