@@ -12,11 +12,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    actions, canvas, div, fill, img, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem,
-    Context, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Image, ImageFormat,
-    KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextRun,
+    actions, canvas, deferred, div, fill, img, point, prelude::*, px, rgb, size, App, Bounds,
+    ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Image,
+    ImageFormat, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextRun,
     TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
@@ -34,6 +34,16 @@ mod update;
 use gpui_platform::application;
 use keybind::Action as KbAction;
 use txtlens_core::{Document, SearchHit};
+
+/// Menu open/close state machine: clicking the open menu closes it,
+/// clicking another menu switches to it.
+fn toggle_menu(current: Option<usize>, clicked: usize) -> Option<usize> {
+    if current == Some(clicked) {
+        None
+    } else {
+        Some(clicked)
+    }
+}
 
 actions!(
     txtlens,
@@ -3392,12 +3402,12 @@ impl Render for Editor {
                                     .hover(|s| s.bg(rgb(pal.input_bg)).text_color(rgb(pal.text)))
                                     .cursor(CursorStyle::PointingHand)
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
-                                        this.menu_open = if this.menu_open == Some(mi) { None } else { Some(mi) };
+                                        this.menu_open = toggle_menu(this.menu_open, mi);
                                         cx.notify();
                                     }))
                                     .child(title),
                             )
-                            .when(menu_open == Some(mi), |d| d.child(
+                            .when(menu_open == Some(mi), |d| d.child(deferred(
                                 div().absolute().top(px(28.)).left_0().w(px(240.)).p(px(4.))
                                     .rounded(px(8.)).bg(rgb(pal.card)).border_1()
                                     .border_color(rgb(pal.border)).shadow_lg()
@@ -3412,8 +3422,7 @@ impl Render for Editor {
                                             }))
                                             .child(div().flex_1().text_size(px(13.)).text_color(rgb(pal.text)).child(label))
                                             .child(div().text_size(px(12.)).text_color(rgb(pal.tertiary)).child(hint_text))
-                                    })),
-                            ))
+                                    })) ).with_priority(10)))
                     }))
                     .child(div().ml_auto().pr(px(8.)).text_size(px(12.)).text_color(rgb(pal.tertiary))
                         .child(format!("TxtLens v{}", update::CURRENT_VERSION))),
@@ -3715,7 +3724,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_drag_mode, DragMode};
+    use super::{next_drag_mode, toggle_menu, DragMode};
 
     #[test]
     fn scrollbar_press_never_selects() {
@@ -3724,6 +3733,13 @@ mod tests {
         // Moving over text mid-drag keeps Scrollbar until release.
         assert_eq!(next_drag_mode(m, false, true, false), DragMode::Scrollbar);
         assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+    }
+
+    #[test]
+    fn menu_toggle_state_machine() {
+        assert_eq!(toggle_menu(None, 0), Some(0));
+        assert_eq!(toggle_menu(Some(0), 0), None);
+        assert_eq!(toggle_menu(Some(0), 2), Some(2));
     }
 
     #[test]
