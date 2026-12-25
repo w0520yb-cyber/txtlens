@@ -1,1 +1,1 @@
-{"version": "0.2.1", "notes": "0.2.1 Markdown 预览提示改进：.md 打开自动预览时打字会明确提示按 Ctrl+Shift+V 切回编辑，预览页右上角新增「编辑」按钮，状态栏预览标识更醒目。编辑功能本身正常。 新增 SQL 支持：.sql 文件右键打开方式可选 TxtLens，编辑器 SQL 语法高亮。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.1.exe", "published_at": "2026-12-25"}
+{"version": "0.2.3", "notes": "0.2.3 内存与 CPU 优化：超长行只解码可见窗口、行布局缓存加字节上限、下载进度节流；打开 40MB 日志内存大幅下降、空闲接近零 CPU。含 0.2.2 滚动性能与滚动条拖动修复。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.3.exe", "published_at": "2026-12-25"}

@@ -29,6 +29,15 @@ pub trait TextSource: Send {
     fn line_count(&self) -> usize;
     /// 0 基行号取文本；越界返回空串。
     fn line_text(&self, line: usize) -> String;
+    /// 行字节数（超长行判定）；未知返回 0。
+    fn line_byte_len(&self, _line: usize) -> usize {
+        0
+    }
+    /// 只解码行内字节窗口（超长行渲染，防整行分配）。
+    fn line_text_range(&self, line: usize, rel_start: usize, max_bytes: usize) -> String {
+        let _ = (rel_start, max_bytes);
+        self.line_text(line)
+    }
     fn encoding_name(&self) -> &str;
     fn title(&self) -> String;
 
@@ -80,6 +89,10 @@ pub trait TextSource: Send {
     }
     fn is_dirty(&self) -> bool {
         false
+    }
+    /// 内容版本（编辑后变化），GUI 行布局缓存失效键。
+    fn content_version(&self) -> u64 {
+        0
     }
     fn insert_at(&self, _pos: Pos, _text: &str) -> io::Result<()> {
         Err(read_only_error())
@@ -179,6 +192,14 @@ impl TextSource for CoreSource {
     fn line_text(&self, line: usize) -> String {
         self.read().line_text(line).unwrap_or_default()
     }
+    fn line_byte_len(&self, line: usize) -> usize {
+        self.read().line_byte_len(line).unwrap_or(0)
+    }
+    fn line_text_range(&self, line: usize, rel_start: usize, max_bytes: usize) -> String {
+        self.read()
+            .line_text_range(line, rel_start, max_bytes)
+            .unwrap_or_default()
+    }
 
     fn encoding_name(&self) -> &str {
         &self.encoding
@@ -235,6 +256,10 @@ impl TextSource for CoreSource {
 
     fn is_dirty(&self) -> bool {
         self.read().is_dirty()
+    }
+
+    fn content_version(&self) -> u64 {
+        self.read().version()
     }
 
     fn insert_at(&self, pos: Pos, text: &str) -> io::Result<()> {
@@ -302,6 +327,7 @@ pub struct MemorySource {
 }
 
 struct MemState {
+    version: u64,
     lines: Vec<String>,
     path: Option<PathBuf>,
     saved_text: String,
@@ -314,6 +340,7 @@ impl MemorySource {
         Self {
             name: format!("未命名 {n}"),
             state: RwLock::new(MemState {
+                version: 0,
                 lines: vec![String::new()],
                 path: None,
                 saved_text: String::new(),
@@ -433,6 +460,10 @@ impl TextSource for MemorySource {
         Self::text_of(&st.lines) != st.saved_text
     }
 
+    fn content_version(&self) -> u64 {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).version
+    }
+
     fn insert_at(&self, pos: Pos, text: &str) -> io::Result<()> {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         if pos.0 >= st.lines.len() {
@@ -441,6 +472,7 @@ impl TextSource for MemorySource {
         let snapshot = st.lines.clone();
         st.undo_stack.push(snapshot);
         st.redo_stack.clear();
+        st.version += 1;
         let line = st.lines[pos.0].clone();
         let byte_col = line
             .char_indices()
@@ -467,6 +499,7 @@ impl TextSource for MemorySource {
         let snapshot = st.lines.clone();
         st.undo_stack.push(snapshot);
         st.redo_stack.clear();
+        st.version += 1;
         let head: String = st.lines[start.0].chars().take(start.1).collect();
         let tail: String = st.lines[end.0].chars().skip(end.1).collect();
         st.lines.splice(start.0..=end.0, [format!("{head}{tail}")]);
@@ -498,6 +531,7 @@ impl TextSource for MemorySource {
             Some(prev) => {
                 let cur = std::mem::replace(&mut st.lines, prev);
                 st.redo_stack.push(cur);
+                st.version += 1;
                 true
             }
             None => false,
@@ -510,6 +544,7 @@ impl TextSource for MemorySource {
             Some(next) => {
                 let cur = std::mem::replace(&mut st.lines, next);
                 st.undo_stack.push(cur);
+                st.version += 1;
                 true
             }
             None => false,

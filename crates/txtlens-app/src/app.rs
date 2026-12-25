@@ -1,6 +1,8 @@
 //! 极简 GUI：细菜单栏 + 中央虚拟滚动文本区 + 底部状态栏，查找为 Ctrl+F 浮动弹窗。
 //! 非目标：语法高亮、插件、项目树、设置中心。（多标签 0.1.9 应发起人要求加入。）
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -40,6 +42,159 @@ const CHECKING_UPDATE_MESSAGE: &str = "正在检查更新…";
 const MENU_DROPDOWN_MIN_WIDTH: f32 = 200.0;
 const MENU_ROW_HEIGHT: f32 = 28.0;
 const MD_PREVIEW_HINT: &str = "预览模式，按 Ctrl+Shift+V 切回编辑（或点右上角「编辑」）";
+/// 可见行 galley 缓存上限（行）。滚动命中缓存零解码零布局（0.2.2 性能）。
+const LINE_CACHE_CAP: usize = 256;
+/// 行布局缓存字节上限（估算），防滚动全文件时缓存膨胀（0.2.3 内存）。
+const LINE_CACHE_BYTE_CAP: usize = 8 * 1024 * 1024;
+/// 超过此字符数的行只布局横向可见窗口片段，不整行布局。
+const LONG_LINE_CHARS: usize = 3000;
+const LONG_LINE_WINDOW_CHARS: usize = 1200;
+const LONG_LINE_BUCKET_CHARS: usize = 256;
+
+type LineCacheKey = (u64, usize, u64, u32, bool, u8, usize);
+
+/// 简单 LRU：HashMap + 顺序队列，超上限淘汰最旧。
+struct LruCache<K: Eq + Hash + Clone, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+    byte_cap: usize,
+    total_bytes: usize,
+    value_bytes: fn(&V) -> usize,
+}
+impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
+    #[cfg(test)]
+    fn new(cap: usize) -> Self {
+        Self::with_byte_cap(cap, usize::MAX, |_| 0)
+    }
+    fn with_byte_cap(cap: usize, byte_cap: usize, value_bytes: fn(&V) -> usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap,
+            byte_cap,
+            total_bytes: 0,
+            value_bytes,
+        }
+    }
+    fn get(&mut self, key: &K) -> Option<V> {
+        let v = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+        Some(v)
+    }
+    fn insert(&mut self, key: K, value: V) {
+        let bytes = (self.value_bytes)(&value);
+        if let Some(old) = self.map.insert(key.clone(), value) {
+            self.total_bytes = self.total_bytes.saturating_sub((self.value_bytes)(&old));
+        } else {
+            self.order.push_back(key);
+        }
+        self.total_bytes += bytes;
+        while self.map.len() > self.cap || self.total_bytes > self.byte_cap {
+            if self.map.len() <= 1 {
+                break;
+            }
+            if let Some(old) = self.order.pop_front() {
+                if let Some(v) = self.map.remove(&old) {
+                    self.total_bytes = self.total_bytes.saturating_sub((self.value_bytes)(&v));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// 一行已布局结果。超长行只含窗口片段：start_col/end_col 为片段字符列范围，
+/// prefix_w 为片段之前文本的估算像素宽（等宽字体下足够定位）。
+#[derive(Clone)]
+struct CachedLine {
+    galley: Arc<egui::Galley>,
+    start_col: usize,
+    end_col: usize,
+    prefix_w: f32,
+    est_bytes: usize,
+}
+
+fn est_char_w(c: char, font_size: f32) -> f32 {
+    // 等宽拉丁约 0.6em；CJK/全角约 1em。
+    if (c as u32) >= 0x1100 {
+        font_size
+    } else {
+        font_size * 0.6
+    }
+}
+
+/// 超长行窗口：返回 (起始字符列, 片段文本, 片段前估算宽度)。
+/// 普通行整行返回。bucket 对齐使横向小幅滚动命中同一缓存。
+fn line_window(text: &str, h_offset: f32, font_size: f32) -> (usize, String, f32) {
+    let total = text.chars().count();
+    if total <= LONG_LINE_CHARS {
+        return (0, text.to_owned(), 0.0);
+    }
+    let approx_col = (h_offset / (font_size * 0.6)) as usize;
+    let start = approx_col.saturating_sub(200) / LONG_LINE_BUCKET_CHARS * LONG_LINE_BUCKET_CHARS;
+    let mut prefix_w = 0.0f32;
+    let mut slice = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i < start {
+            prefix_w += est_char_w(c, font_size);
+        } else if i < start + LONG_LINE_WINDOW_CHARS {
+            slice.push(c);
+        } else {
+            break;
+        }
+    }
+    (start, slice, prefix_w)
+}
+
+fn bucket_for(h_offset: f32, font_size: f32) -> usize {
+    let approx_col = (h_offset / (font_size * 0.6)) as usize;
+    approx_col.saturating_sub(200) / LONG_LINE_BUCKET_CHARS * LONG_LINE_BUCKET_CHARS
+}
+
+/// 缓存行内字符列 -> 相对行首的像素 x（片段外按等宽估算外推）。
+/// 拖动模式状态机：滚动条拖动与文本选区互斥，指针移出区域不切换模式，
+/// 只有释放才回到 None（0.2.2 真机 bug：拖滚动条移开变文本选择）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragMode {
+    None,
+    Scrollbar,
+    Select,
+}
+
+fn next_drag_mode(
+    cur: DragMode,
+    pressed_in_scrollbar: bool,
+    pressed_in_text: bool,
+    released: bool,
+) -> DragMode {
+    if released {
+        return DragMode::None;
+    }
+    match cur {
+        DragMode::None if pressed_in_scrollbar => DragMode::Scrollbar,
+        DragMode::None if pressed_in_text => DragMode::Select,
+        other => other,
+    }
+}
+
+fn col_x_cached(line: &CachedLine, col: usize, font_size: f32) -> f32 {
+    if col <= line.start_col {
+        line.prefix_w - (line.start_col - col) as f32 * font_size * 0.6
+    } else if col >= line.end_col {
+        line.prefix_w + line.galley.size().x + (col - line.end_col) as f32 * font_size * 0.6
+    } else {
+        line.prefix_w + col_x(&line.galley, col - line.start_col)
+    }
+}
 
 /// 检查更新结束后状态栏文案：只清自己的「正在检查更新…」，
 /// 不误删检查期间用户触发的其它提示。
@@ -232,6 +387,11 @@ pub struct TxtLensApp {
     /// 待确认关闭的标签下标（未保存确认卡片）。
     pending_close: Option<usize>,
     untitled_counter: usize,
+    line_cache: LruCache<LineCacheKey, CachedLine>,
+    /// 累计实际布局行数（基准/测试计数，缓存命中不增）。
+    layout_count: u64,
+    digit_w_cache: Option<f32>,
+    drag_mode: DragMode,
 }
 
 impl TxtLensApp {
@@ -294,6 +454,14 @@ impl TxtLensApp {
             active_tab: 0,
             pending_close: None,
             untitled_counter: 0,
+            line_cache: LruCache::with_byte_cap(
+                LINE_CACHE_CAP,
+                LINE_CACHE_BYTE_CAP,
+                |c: &CachedLine| c.est_bytes,
+            ),
+            layout_count: 0,
+            digit_w_cache: None,
+            drag_mode: DragMode::None,
         }
     }
 
@@ -388,9 +556,18 @@ impl TxtLensApp {
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
             let progress_ctx = ctx.clone();
+            let last = std::sync::atomic::AtomicU64::new(0);
             let result = update::download_installer(&manifest, &cancel, &|p| {
-                let _ = progress_tx.send(DownloadMsg::Progress(p));
-                progress_ctx.request_repaint();
+                // 进度回调节流 100ms，避免每分块唤醒 UI（CPU）。
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if now.saturating_sub(last.load(Ordering::Relaxed)) >= 100 {
+                    last.store(now, Ordering::Relaxed);
+                    let _ = progress_tx.send(DownloadMsg::Progress(p));
+                    progress_ctx.request_repaint();
+                }
             });
             let _ = tx.send(DownloadMsg::Done(result));
             ctx.request_repaint();
@@ -1306,7 +1483,7 @@ impl TxtLensApp {
                 self.message = "已取消搜索".to_owned();
             }
             Err(TryRecvError::Empty) => {
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
             }
             Err(TryRecvError::Disconnected) => {
                 self.find_pending = None;
@@ -2721,11 +2898,12 @@ impl eframe::App for TxtLensApp {
                 let digits = total.max(1).to_string().len();
                 self.gutter_width = if self.show_line_numbers {
                     // 按实际数字字宽测量（等宽字体下每位等宽），不估算。
-                    let digit_w = ui
-                        .painter()
-                        .layout_no_wrap("0".to_owned(), FontId::monospace(12.0), pal.text)
-                        .size()
-                        .x;
+                    let digit_w = *self.digit_w_cache.get_or_insert_with(|| {
+                        ui.painter()
+                            .layout_no_wrap("0".to_owned(), FontId::monospace(12.0), pal.text)
+                            .size()
+                            .x
+                    });
                     gutter_width_for(digits, digit_w)
                 } else {
                     12.0
@@ -2756,24 +2934,52 @@ impl eframe::App for TxtLensApp {
                     }
                 }
 
-                // 点击/拖动：滚动条区跳位置，文本区定光标（行+列）、拖出选区。
-                if total > 0 && (response.clicked() || response.dragged()) {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        if scrollbar_rect.contains(pos) {
+                // 点击/拖动状态机：按下位置决定模式，拖动中指针移出滚动条/
+                // 编辑区不切换模式，释放才结束。滚动条模式禁用选区与光标定位。
+                let (pressed, down, released, pointer_pos) = ctx.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.pointer.latest_pos(),
+                    )
+                });
+                if total > 0 {
+                    let in_scrollbar = pointer_pos.is_some_and(|pos| scrollbar_rect.contains(pos));
+                    let in_text = pointer_pos
+                        .is_some_and(|pos| rect.contains(pos) && !scrollbar_rect.contains(pos));
+                    self.drag_mode = next_drag_mode(
+                        self.drag_mode,
+                        pressed && in_scrollbar,
+                        pressed && in_text,
+                        released,
+                    );
+                }
+                if self.drag_mode == DragMode::Scrollbar {
+                    if down {
+                        if let Some(pos) = pointer_pos {
                             let frac = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
                             self.scroll_offset = frac as f64 * self.max_offset();
+                        }
+                    }
+                } else if total > 0 && (response.clicked() || response.dragged()) {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        if scrollbar_rect.contains(pos) {
+                            // 已由状态机处理（按下帧 drag_mode 已切 Scrollbar），此处不达。
                         } else {
                             let row = ((self.scroll_offset + (pos.y - rect.top()) as f64)
                                 / row_height as f64)
                                 .floor() as usize;
                             let row = row.min(total - 1);
                             let painter = ui.painter_at(rect);
-                            let galley = painter.layout_no_wrap(
-                                self.source.line_text(row),
-                                font.clone(),
-                                pal.text,
+                            let (start_col, slice, prefix_w) = line_window(
+                                &self.source.line_text(row),
+                                self.h_offset,
+                                self.font_size,
                             );
-                            let col = col_at_x(&galley, pos.x - (text_x - self.h_offset));
+                            let galley = painter.layout_no_wrap(slice, font.clone(), pal.text);
+                            let col = start_col
+                                + col_at_x(&galley, pos.x - (text_x - self.h_offset + prefix_w));
                             let shift = ctx.input(|i| i.modifiers.shift);
                             if response.drag_started() && !shift {
                                 self.anchor = Some((row, col));
@@ -2788,6 +2994,21 @@ impl eframe::App for TxtLensApp {
                                 }
                                 self.find_focused = false;
                             }
+                        }
+                    }
+                }
+
+                // 选区拖到边缘自动滚动（指针在编辑区外仍跟随）。
+                if self.drag_mode == DragMode::Select && down {
+                    if let Some(pos) = pointer_pos {
+                        if pos.y < rect.top() + 4.0 {
+                            self.scroll_offset -= row_height as f64;
+                            self.clamp_offset();
+                            ctx.request_repaint();
+                        } else if pos.y > rect.bottom() - 4.0 {
+                            self.scroll_offset += row_height as f64;
+                            self.clamp_offset();
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -2827,6 +3048,17 @@ impl eframe::App for TxtLensApp {
                     .source
                     .file_path_owned()
                     .and_then(|p| Language::from_path(&p));
+                let lang_id: u8 = match language {
+                    Some(Language::Sql) => 1,
+                    None => 0,
+                };
+                let source_hash = {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    self.source.title().hash(&mut h);
+                    h.finish()
+                };
+                let content_version = self.source.content_version();
+                let bucket = bucket_for(self.h_offset, self.font_size);
                 let mut cursor_px: Option<Pos2> = None;
                 for (slot, line) in range.enumerate() {
                     let y = first_top + slot as f32 * row_height;
@@ -2840,39 +3072,97 @@ impl eframe::App for TxtLensApp {
                             pal.current_line,
                         );
                     }
-                    let line_text = self.source.line_text(line);
-                    let galley = match language {
-                        Some(lang) => {
-                            let mut job = egui::text::LayoutJob::default();
-                            job.wrap.max_width = f32::INFINITY;
-                            let fmt = |color: Color32| egui::TextFormat {
-                                font_id: font.clone(),
-                                color,
-                                ..Default::default()
-                            };
-                            let mut pos = 0;
-                            for (range, kind) in lang.spans(&line_text) {
-                                if range.start > pos {
-                                    job.append(&line_text[pos..range.start], 0.0, fmt(pal.text));
-                                }
-                                job.append(
-                                    &line_text[range.clone()],
-                                    0.0,
-                                    fmt(pal.token_color(kind)),
-                                );
-                                pos = range.end;
-                            }
-                            if pos < line_text.len() {
-                                job.append(&line_text[pos..], 0.0, fmt(pal.text));
-                            }
-                            painter.layout_job(job)
-                        }
-                        None => painter.layout_no_wrap(line_text, font.clone(), pal.text),
+                    let key = |b: usize| -> LineCacheKey {
+                        (
+                            source_hash,
+                            line,
+                            content_version,
+                            self.font_size.to_bits(),
+                            self.dark,
+                            lang_id,
+                            b,
+                        )
                     };
+                    let cached = self
+                        .line_cache
+                        .get(&key(bucket))
+                        .or_else(|| self.line_cache.get(&key(0)));
+                    let cached = match cached {
+                        Some(c) => c,
+                        None => {
+                            self.layout_count += 1;
+                            // 超长行只解码字节窗口，绝不整行分配（0.2.3 内存：
+                            // 旧版每帧整行解码+布局，堆保留导致 GB 级占用）。
+                            let byte_len = self.source.line_byte_len(line);
+                            let is_long = byte_len > LONG_LINE_CHARS * 4;
+                            let (start_col, slice, prefix_w) = if is_long {
+                                let start = bucket;
+                                let slice = self.source.line_text_range(
+                                    line,
+                                    start,
+                                    LONG_LINE_WINDOW_CHARS * 4,
+                                );
+                                let slice: String =
+                                    slice.chars().take(LONG_LINE_WINDOW_CHARS).collect();
+                                (start, slice, start as f32 * self.font_size * 0.6)
+                            } else {
+                                let line_text = self.source.line_text(line);
+                                line_window(&line_text, self.h_offset, self.font_size)
+                            };
+                            let end_col = start_col + slice.chars().count();
+                            let slice_len = slice.len();
+                            let galley = match language {
+                                Some(lang) => {
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.wrap.max_width = f32::INFINITY;
+                                    let fmt = |color: Color32| egui::TextFormat {
+                                        font_id: font.clone(),
+                                        color,
+                                        ..Default::default()
+                                    };
+                                    let mut pos = 0;
+                                    for (range, kind) in lang.spans(&slice) {
+                                        if range.start > pos {
+                                            job.append(
+                                                &slice[pos..range.start],
+                                                0.0,
+                                                fmt(pal.text),
+                                            );
+                                        }
+                                        job.append(
+                                            &slice[range.clone()],
+                                            0.0,
+                                            fmt(pal.token_color(kind)),
+                                        );
+                                        pos = range.end;
+                                    }
+                                    if pos < slice.len() {
+                                        job.append(&slice[pos..], 0.0, fmt(pal.text));
+                                    }
+                                    painter.layout_job(job)
+                                }
+                                None => painter.layout_no_wrap(slice, font.clone(), pal.text),
+                            };
+                            let est_bytes = slice_len * 32 + 256;
+                            let c = CachedLine {
+                                galley,
+                                start_col,
+                                end_col,
+                                prefix_w,
+                                est_bytes,
+                            };
+                            self.line_cache
+                                .insert(key(if is_long { bucket } else { 0 }), c.clone());
+                            c
+                        }
+                    };
+                    let galley = &cached.galley;
                     // 搜索命中高亮（文字之下，当前命中更醒目）。
                     for (idx, hit) in visible_hits.iter().filter(|(_, h)| h.line == line) {
-                        let x0 = text_x - self.h_offset + col_x(&galley, hit.col);
-                        let x1 = text_x - self.h_offset + col_x(&galley, hit.col + needle_chars);
+                        let x0 =
+                            text_x - self.h_offset + col_x_cached(&cached, hit.col, self.font_size);
+                        let x1 = text_x - self.h_offset
+                            + col_x_cached(&cached, hit.col + needle_chars, self.font_size);
                         let color = if self.find_current == Some(*idx) {
                             pal.hit_current
                         } else {
@@ -2891,13 +3181,11 @@ impl eframe::App for TxtLensApp {
                     if let Some((start, end)) = selection {
                         if line >= start.0 && line <= end.0 {
                             let from = if line == start.0 { start.1 } else { 0 };
-                            let to = if line == end.0 {
-                                end.1
-                            } else {
-                                galley.rows.first().map_or(0, |r| r.glyphs.len())
-                            };
-                            let x0 = text_x - self.h_offset + col_x(&galley, from);
-                            let mut x1 = text_x - self.h_offset + col_x(&galley, to);
+                            let to = if line == end.0 { end.1 } else { cached.end_col };
+                            let x0 = text_x - self.h_offset
+                                + col_x_cached(&cached, from, self.font_size);
+                            let mut x1 =
+                                text_x - self.h_offset + col_x_cached(&cached, to, self.font_size);
                             if line < end.0 {
                                 x1 += 8.0;
                             }
@@ -2926,13 +3214,14 @@ impl eframe::App for TxtLensApp {
                         );
                     }
                     painter.galley(
-                        Pos2::new(text_x - self.h_offset, y + text_y_pad),
+                        Pos2::new(text_x - self.h_offset + cached.prefix_w, y + text_y_pad),
                         galley.clone(),
                         pal.text,
                     );
                     if line == self.cursor.0 && total > 0 {
                         cursor_px = Some(Pos2::new(
-                            text_x - self.h_offset + col_x(&galley, self.cursor.1),
+                            text_x - self.h_offset
+                                + col_x_cached(&cached, self.cursor.1, self.font_size),
                             y,
                         ));
                     }
@@ -2990,7 +3279,9 @@ impl eframe::App for TxtLensApp {
                             Stroke::new(1.0_f32, pal.cursor),
                         );
                     }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                    if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(530));
+                    }
                 }
 
                 // 覆盖式细滚动条：轨道透明、滑块 8px 全圆角半透明（DESIGN §3）。
@@ -3026,6 +3317,61 @@ impl eframe::App for TxtLensApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_mode_scrollbar_sticks_until_release() {
+        // 按下滚动条 -> Scrollbar；移出后按文本区判定也不切换；释放回 None。
+        let m = next_drag_mode(DragMode::None, true, false, false);
+        assert_eq!(m, DragMode::Scrollbar);
+        assert_eq!(next_drag_mode(m, false, true, false), DragMode::Scrollbar);
+        assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+        let m = next_drag_mode(DragMode::None, false, true, false);
+        assert_eq!(m, DragMode::Select);
+        assert_eq!(next_drag_mode(m, true, false, false), DragMode::Select);
+        assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+    }
+
+    #[test]
+    fn line_window_truncates_long_lines() {
+        let text = "x".repeat(20_000);
+        let (start, slice, prefix) = line_window(&text, 0.0, 14.5);
+        assert_eq!(start, 0);
+        assert_eq!(slice.chars().count(), LONG_LINE_WINDOW_CHARS);
+        assert_eq!(prefix, 0.0);
+        // 横滚到约 5000 列：窗口对齐 bucket、片段有界、前缀宽为正。
+        let (start, slice, prefix) = line_window(&text, 5000.0 * 14.5 * 0.6, 14.5);
+        assert!(start > 4000 && start % LONG_LINE_BUCKET_CHARS == 0);
+        assert!(slice.chars().count() <= LONG_LINE_WINDOW_CHARS);
+        assert!(prefix > 0.0);
+        // 普通行整行返回。
+        let (start, slice, _) = line_window("hello", 9999.0, 14.5);
+        assert_eq!((start, slice.as_str()), (0, "hello"));
+    }
+
+    #[test]
+    fn lru_cache_byte_cap_evicts() {
+        let mut c: LruCache<usize, usize> = LruCache::with_byte_cap(100, 25, |v| *v);
+        for i in 0..10 {
+            c.insert(i, 10);
+        }
+        assert!(c.total_bytes <= 25, "total_bytes={}", c.total_bytes);
+        assert!(c.len() <= 3);
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest() {
+        let mut c: LruCache<usize, usize> = LruCache::new(3);
+        for i in 0..5 {
+            c.insert(i, i * 10);
+        }
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.get(&0), None);
+        assert_eq!(c.get(&4), Some(40));
+        // 命中刷新顺序后不被淘汰。
+        assert_eq!(c.get(&2), Some(20));
+        c.insert(9, 90);
+        assert_eq!(c.get(&2), Some(20));
+    }
 
     #[test]
     fn visible_range_only_covers_viewport() {

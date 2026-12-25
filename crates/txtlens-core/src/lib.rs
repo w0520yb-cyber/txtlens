@@ -174,6 +174,12 @@ impl Document {
         self.state_id != self.saved_state_id
     }
 
+    /// 内容版本：每次编辑/撤销/重做后变化（撤销回旧状态时回到旧值），
+    /// GUI 用作行布局缓存失效键。
+    pub fn version(&self) -> u64 {
+        self.state_id
+    }
+
     /// Whether there is an edit to undo. Saving clears the history.
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
@@ -243,6 +249,33 @@ impl Document {
         } else {
             Some(text)
         }
+    }
+
+    /// Line length in bytes (original encoding, incl. terminator).
+    pub fn line_byte_len(&self, line: usize) -> Option<usize> {
+        let (start, end) = self.line_bounds(line)?;
+        Some(end - start)
+    }
+
+    /// Decode only a byte sub-range of a line (relative to line start).
+    /// For super-long lines the GUI renders a window without decoding
+    /// the whole line into memory every frame.
+    pub fn line_text_range(
+        &self,
+        line: usize,
+        rel_start: usize,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let (start, end) = self.line_bounds(line)?;
+        let from = (start + rel_start).min(end);
+        let to = (from + max_bytes).min(end);
+        let mut bytes = self.read_range(from..to);
+        strip_line_terminator(
+            &mut bytes,
+            self.is_utf16(),
+            self.encoding_name == "UTF-16BE",
+        );
+        Some(self.encoding.decode(&bytes).0.into_owned())
     }
 
     /// Byte offset of (`line`, `char_col`) in the current content, in the

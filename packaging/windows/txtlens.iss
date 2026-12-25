@@ -18,7 +18,7 @@
 #define AppName "TxtLens"
 ; CI may inject the tag version: ISCC.exe /DAppVersion=1.2.3 ...
 #ifndef AppVersion
-  #define AppVersion "0.2.1"
+  #define AppVersion "0.2.3"
 #endif
 ; TODO(发布前): replace with the real publisher name once naming is settled.
 #define AppPublisher "TxtLens Contributors"
