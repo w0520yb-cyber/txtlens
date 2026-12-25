@@ -1,1 +1,1 @@
-{"version": "0.2.3", "notes": "0.2.3 内存与 CPU 优化：超长行只解码可见窗口、行布局缓存加字节上限、下载进度节流；打开 40MB 日志内存大幅下降、空闲接近零 CPU。含 0.2.2 滚动性能与滚动条拖动修复。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.3.exe", "published_at": "2026-12-25"}
+{"version": "0.2.4", "notes": "0.2.4 安装器换 NSIS 品牌定制：欢迎横幅、中文界面、完成页一键运行；安装位置与右键打开方式注册不变，覆盖升级自动关闭旧进程。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.4.exe", "published_at": "2026-12-25"}

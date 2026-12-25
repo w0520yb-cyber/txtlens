@@ -79,20 +79,21 @@ jobs:
           cp target/release/txtlens-app.exe dist/TxtLens/TxtLens.exe
           cd dist && 7z a "txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.zip" TxtLens
 
-      # ---- Windows：Inno Setup 安装包（per-user，免管理员）----
+      # ---- Windows：NSIS 品牌安装包（per-user，免管理员）----
       # 与便携 zip 并存。未签名，SmartScreen 会提示，见 docs/PACKAGING.md。
       - name: Package (Windows installer)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
           }
-          if (-not $iscc) { throw "ISCC.exe not found after choco install innosetup" }
+          if (-not $makensis) { throw "makensis.exe not found after choco install nsis" }
           $ver = "${{ steps.version.outputs.version }}" -replace '^v', ''
-          & $iscc.Source "/DAppVersion=$ver" packaging\windows\txtlens.iss
+          New-Item -ItemType Directory -Force packaging\windows\output | Out-Null
+          & $makensis.Source "/DAPP_VERSION=$ver" packaging\windows\txtlens.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item packaging\windows\output\TxtLens-Setup-*.exe dist\
 

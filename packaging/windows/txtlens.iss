@@ -1,3 +1,5 @@
+; LEGACY: superseded by txtlens.nsi (NSIS) since 0.2.4. Kept for reference/fallback.
+
 ; TxtLens Windows installer (Inno Setup 6)
 ;
 ; Per-user install: no administrator rights needed, installs to

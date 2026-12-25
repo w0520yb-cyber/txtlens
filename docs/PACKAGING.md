@@ -39,13 +39,13 @@ macOS 需要 Xcode Command Line Tools。
 | 平台 | 产物 | 内容 | 说明 |
 |---|---|---|---|
 | Windows x64 | `txtlens-<版本>-windows-x64.zip` | `TxtLens/TxtLens.exe` | 便携版，解压即用；未签名会触发 SmartScreen 提示 |
-| Windows x64 | `TxtLens-Setup-<版本>.exe` | Inno Setup 安装包 | per-user 安装（免管理员），开始菜单/桌面快捷方式，右键「打开方式」注册（可选 .txt/.log/.md 默认关联）；未签名会触发 SmartScreen 提示 |
+| Windows x64 | `TxtLens-Setup-<版本>.exe` | NSIS 品牌安装包 | per-user 安装（免管理员），开始菜单/桌面快捷方式，右键「打开方式」注册（可选 .txt/.log/.md 默认关联）；未签名会触发 SmartScreen 提示 |
 | macOS arm64 | `txtlens-<版本>-macos-arm64.tar.gz` | `TxtLens.app`（Contents/MacOS/TxtLens + Info.plist） | 未签名未公证，他人机器上会被 Gatekeeper 拦截；Intel Mac 需另加 x86_64 构建或 universal binary |
 | Linux x64 | `txtlens-<版本>-linux-x64.tar.gz` | `TxtLens/TxtLens` | 依赖系统 X11/Wayland 与 OpenGL 库；后续可考虑 AppImage |
 
 版本号：标签构建用标签名（如 `v0.1.0`），手动构建用 `manual-<短SHA>`，
 出现在压缩包文件名中；Windows 安装包由 release.yml 以
-`/DAppVersion=<去掉 v 的版本>` 注入同一版本。
+`/DAPP_VERSION=<去掉 v 的版本>` 注入同一版本。
 
 ## Windows 安装包（Inno Setup）
 
@@ -110,7 +110,7 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
    定正式名后同步改二进制名、Bundle ID（当前占位 `com.example.txtlens`）、README。
 2. **Windows 签名**：购买/申请代码签名证书（或用 SignPath 等开源签名服务），
    在 release.yml 打包步前对 `TxtLens.exe` 与安装包签名；无签名时
-   SmartScreen 会警告。文件关联已由 Inno Setup 安装包写入
+   SmartScreen 会警告。文件关联已由 NSIS 品牌安装包写入
    `HKCU\Software\Classes`（打开方式无条件注册、默认关联可选），
    便携版不写注册表。
 3. **macOS 签名与公证**：需 Apple Developer 账号（年费）与 Developer ID
@@ -127,3 +127,24 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
 - Linux 二进制在较新的 glibc 上构建，旧发行版可能跑不了；后续可用
   musl 静态构建或在旧版 ubuntu runner 上构建缓解（GUI 动态库仍需系统提供）。
 - CI/release workflow 尚未在真实 GitHub 仓库跑过，首次推送后需看一轮结果再修。
+
+## Windows 安装包（NSIS，0.2.4 起）
+
+品牌定制安装器（MUI2）：欢迎横幅、页眉图标、中文文案、完成页一键运行，
+功能与旧 Inno 版对等（per-user 免管理员、右键「打开方式」注册 25 个扩展名、
+可选 .txt/.log/.md 默认关联默认不勾、覆盖升级自动关闭旧进程、`/S` 静默）。
+
+- 脚本：`packaging/windows/txtlens.nsi`；素材 `packaging/windows/nsis-assets/`
+  （welcome.bmp 164x314、header.bmp 150x57），由
+  `packaging/windows/make_nsis_assets.py` 从横幅原图 + 图标生成（需 Pillow）。
+- 安装 NSIS：`winget install NSIS.NSIS` 或 `choco install nsis`。
+- 构建（仓库根目录，先 `cargo build --release -p txtlens-app`）：
+
+```powershell
+makensis packaging\windows\txtlens.nsi
+# 覆盖版本/源 exe：
+makensis /DAPP_VERSION=0.2.4 /DSOURCE_EXE=C:\path\txtlens-app.exe packaging\windows\txtlens.nsi
+# 产物：packaging\windows\output\TxtLens-Setup-<版本>.exe
+```
+
+- Inno 脚本 `txtlens.iss` 保留为 legacy，不再用于正式发布。
