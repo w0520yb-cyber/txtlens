@@ -13,6 +13,7 @@ use eframe::egui::{
 };
 
 use crate::fonts;
+use crate::highlight::{Language, TokenKind};
 use crate::markdown::{self, Block as MdBlock};
 use crate::source::{CoreSource, EmptySource, Hit, MemorySource, Pos, TextSource};
 use crate::update::{self, CheckOutcome, DownloadError, DownloadProgress, Manifest, UpdateState};
@@ -38,6 +39,7 @@ const CHECKING_UPDATE_MESSAGE: &str = "正在检查更新…";
 /// 下拉菜单最小宽度/行高（0.1.8 真机：下拉过小过挤、字贴边）。
 const MENU_DROPDOWN_MIN_WIDTH: f32 = 200.0;
 const MENU_ROW_HEIGHT: f32 = 28.0;
+const MD_PREVIEW_HINT: &str = "预览模式，按 Ctrl+Shift+V 切回编辑（或点右上角「编辑」）";
 
 /// 检查更新结束后状态栏文案：只清自己的「正在检查更新…」，
 /// 不误删检查期间用户触发的其它提示。
@@ -241,6 +243,15 @@ impl TxtLensApp {
         let dark = system_dark().unwrap_or(false);
         apply_theme(&cc.egui_ctx, dark);
         let font_status = fonts::install_fonts(&cc.egui_ctx);
+        Self::with_defaults(source, message, dark, font_status)
+    }
+
+    fn with_defaults(
+        source: Box<dyn TextSource>,
+        message: String,
+        dark: bool,
+        font_status: String,
+    ) -> Self {
         Self {
             source,
             scroll_offset: 0.0,
@@ -1316,6 +1327,9 @@ impl TxtLensApp {
     // ---- 输入 ----
 
     fn handle_events(&mut self, ctx: &egui::Context) {
+        if !self.find_open {
+            self.find_focused = false;
+        }
         let events = ctx.input(|i| i.events.clone());
         for event in events {
             match event {
@@ -1325,10 +1339,16 @@ impl TxtLensApp {
                     modifiers,
                     ..
                 } => self.handle_key(key, modifiers),
+                Event::Text(_) if self.md_preview && !self.find_focused => {
+                    self.message = MD_PREVIEW_HINT.to_owned();
+                }
                 Event::Text(text) if !self.find_focused && !self.md_preview => {
                     // 控制字符不插入（回车/Tab 走 Key 事件）。
                     let text: String = text.chars().filter(|c| !c.is_control()).collect();
                     self.insert_text(&text);
+                }
+                Event::Ime(_) if self.md_preview && !self.find_focused => {
+                    self.message = MD_PREVIEW_HINT.to_owned();
                 }
                 Event::Ime(ime) if !self.find_focused && !self.md_preview => match ime {
                     ImeEvent::Commit(text) => {
@@ -1346,6 +1366,9 @@ impl TxtLensApp {
                     if self.copy_selection(ctx) {
                         self.delete_selection();
                     }
+                }
+                Event::Paste(_) if self.md_preview && !self.find_focused => {
+                    self.message = MD_PREVIEW_HINT.to_owned();
                 }
                 Event::Paste(text) if !self.find_focused && !self.md_preview => {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1676,6 +1699,21 @@ struct Palette {
     accent: Color32,
     error: Color32,
     input_bg: Color32,
+    syn_keyword: Color32,
+    syn_string: Color32,
+    syn_number: Color32,
+    syn_comment: Color32,
+}
+
+impl Palette {
+    fn token_color(&self, kind: TokenKind) -> Color32 {
+        match kind {
+            TokenKind::Keyword => self.syn_keyword,
+            TokenKind::Str => self.syn_string,
+            TokenKind::Number => self.syn_number,
+            TokenKind::Comment => self.syn_comment,
+        }
+    }
 }
 
 fn palette(dark: bool) -> Palette {
@@ -1698,6 +1736,11 @@ fn palette(dark: bool) -> Palette {
             accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
             error: Color32::from_rgb(0xFF, 0x45, 0x3A),
             input_bg: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+            // Xcode 深色语法色：关键字粉紫、字符串橙红、数字橙、注释灰。
+            syn_keyword: Color32::from_rgb(0xFC, 0x5F, 0xA3),
+            syn_string: Color32::from_rgb(0xFC, 0x6A, 0x5D),
+            syn_number: Color32::from_rgb(0xD0, 0xB8, 0xF5),
+            syn_comment: Color32::from_rgb(0x6C, 0x79, 0x86),
         }
     } else {
         Palette {
@@ -1718,6 +1761,11 @@ fn palette(dark: bool) -> Palette {
             accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
             error: Color32::from_rgb(0xFF, 0x3B, 0x30),
             input_bg: Color32::from_rgb(0xF0, 0xF0, 0xF2),
+            // Xcode 浅色语法色：关键字蓝紫、字符串红棕、数字蓝、注释灰。
+            syn_keyword: Color32::from_rgb(0x9B, 0x23, 0x93),
+            syn_string: Color32::from_rgb(0xC4, 0x1A, 0x16),
+            syn_number: Color32::from_rgb(0x1C, 0x00, 0xCF),
+            syn_comment: Color32::from_rgb(0x5D, 0x6C, 0x79),
         }
     }
 }
@@ -2395,6 +2443,31 @@ impl TxtLensApp {
         };
         let font_size = 15.0; // 阅读正文 15px / 行高 1.65（0.1.9 排版重做）
         let mut link_error: Option<String> = None;
+        let mut exit_preview = false;
+        egui::Area::new(egui::Id::new("md-edit-btn"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, MENU_BAR_HEIGHT + 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                if ui
+                    .add_sized(
+                        [168.0, 32.0],
+                        egui::Button::new(
+                            egui::RichText::new("✎ 编辑  Ctrl+Shift+V")
+                                .size(13.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.accent)
+                        .rounding(8.0),
+                    )
+                    .clicked()
+                {
+                    exit_preview = true;
+                }
+            });
+        if exit_preview {
+            self.exit_md_preview();
+            return;
+        }
         CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg))
             .show(ctx, |ui| {
@@ -2534,10 +2607,12 @@ impl TxtLensApp {
                         ui.label(small("未打开文件".to_owned(), pal.secondary));
                     }
                     if self.md_preview {
-                        ui.label(small(
-                            "Markdown 预览 · Ctrl+Shift+V 回编辑".to_owned(),
-                            pal.secondary,
-                        ));
+                        ui.label(
+                            egui::RichText::new("👁 Markdown 预览 · Ctrl+Shift+V 回编辑")
+                                .size(12.0)
+                                .strong()
+                                .color(pal.accent),
+                        );
                     }
                     if !self.message.is_empty() {
                         ui.label(small(self.message.clone(), pal.secondary));
@@ -2747,6 +2822,11 @@ impl eframe::App for TxtLensApp {
                     Vec::new()
                 };
                 let text_y_pad = (row_height - self.font_size) / 2.0;
+                // 语法高亮语言按扩展名选（.sql 等）；只扫可见行。
+                let language = self
+                    .source
+                    .file_path_owned()
+                    .and_then(|p| Language::from_path(&p));
                 let mut cursor_px: Option<Pos2> = None;
                 for (slot, line) in range.enumerate() {
                     let y = first_top + slot as f32 * row_height;
@@ -2760,8 +2840,35 @@ impl eframe::App for TxtLensApp {
                             pal.current_line,
                         );
                     }
-                    let galley =
-                        painter.layout_no_wrap(self.source.line_text(line), font.clone(), pal.text);
+                    let line_text = self.source.line_text(line);
+                    let galley = match language {
+                        Some(lang) => {
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = f32::INFINITY;
+                            let fmt = |color: Color32| egui::TextFormat {
+                                font_id: font.clone(),
+                                color,
+                                ..Default::default()
+                            };
+                            let mut pos = 0;
+                            for (range, kind) in lang.spans(&line_text) {
+                                if range.start > pos {
+                                    job.append(&line_text[pos..range.start], 0.0, fmt(pal.text));
+                                }
+                                job.append(
+                                    &line_text[range.clone()],
+                                    0.0,
+                                    fmt(pal.token_color(kind)),
+                                );
+                                pos = range.end;
+                            }
+                            if pos < line_text.len() {
+                                job.append(&line_text[pos..], 0.0, fmt(pal.text));
+                            }
+                            painter.layout_job(job)
+                        }
+                        None => painter.layout_no_wrap(line_text, font.clone(), pal.text),
+                    };
                     // 搜索命中高亮（文字之下，当前命中更醒目）。
                     for (idx, hit) in visible_hits.iter().filter(|(_, h)| h.line == line) {
                         let x0 = text_x - self.h_offset + col_x(&galley, hit.col);
@@ -3068,5 +3175,51 @@ mod tests {
         let long = tab_label("这是一个非常非常长的文件名称用来测试截断效果.md");
         assert!(long.ends_with('…'));
         assert!(long.chars().count() <= 19);
+    }
+    fn test_app() -> TxtLensApp {
+        TxtLensApp::with_defaults(Box::new(EmptySource), String::new(), false, String::new())
+    }
+
+    #[test]
+    fn open_real_file_from_empty_state_is_editable() {
+        let file = std::env::temp_dir().join("txtlens-edit-regression.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let mut app = test_app();
+        app.open_path(file.clone());
+        assert!(!app.source.is_empty_state());
+        assert!(app.source.is_editable());
+        app.insert_text("X");
+        assert_eq!(app.source.line_text(0), "Xhello");
+        assert!(app.source.is_dirty());
+        std::fs::remove_file(file).ok();
+    }
+
+    #[test]
+    fn typing_in_markdown_preview_hints_and_toggle_restores_editing() {
+        let file = std::env::temp_dir().join("txtlens-edit-regression.md");
+        std::fs::write(&file, "# Title").unwrap();
+        let mut app = test_app();
+        app.open_path(file.clone());
+        assert!(app.md_preview, ".md 应自动进入预览");
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(Event::Text("X".to_owned()));
+        let _ = ctx.run(input, |ctx| app.handle_events(ctx));
+        assert!(app.md_preview, "预览中打字不直接改文档");
+        assert_eq!(app.message, MD_PREVIEW_HINT);
+        assert_eq!(app.source.line_text(0), "# Title");
+        // Ctrl+Shift+V 切回编辑后可编辑。
+        app.handle_key(
+            Key::V,
+            Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.md_preview);
+        app.insert_text("X");
+        assert_eq!(app.source.line_text(0), "X# Title");
+        std::fs::remove_file(file).ok();
     }
 }

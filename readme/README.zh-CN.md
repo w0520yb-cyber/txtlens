@@ -30,7 +30,7 @@
 
 | 平台 | 下载地址 |
 |---|---|
-| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.2.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.0.exe)** |
+| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.2.1.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.1.exe)** |
 | 全部平台 / 其他版本 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows 安装包暂未代码签名，首次运行 SmartScreen 可能拦截，点
@@ -61,6 +61,7 @@ TxtLens 把分段藏在内部：文件用 mmap 映射而不是全量加载，只
 - **多标签页**——打开文件新开标签不替换当前文件；同文件去重、未保存
   圆点、关闭确认，`Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`，可新建空标签
   另存为。
+- **SQL 语法高亮**——`.sql`/`.ddl`/`.dml` 文件关键字/字符串/数字/注释着色（只扫可见行，大文件不卡），右键打开方式可选 TxtLens。
 - **Markdown 预览**——`.md` 文件自动进入渲染预览（`Ctrl+Shift+V`
   切回编辑）：标题、列表、引用、代码块、表格、链接；超大文件自动
   停留在编辑模式。

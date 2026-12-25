@@ -30,7 +30,7 @@
 
 | 平台 | 下載地址 |
 |---|---|
-| **Windows**（安裝程式，目前使用者安裝，不需系統管理員） | **[TxtLens-Setup-0.2.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.0.exe)** |
+| **Windows**（安裝程式，目前使用者安裝，不需系統管理員） | **[TxtLens-Setup-0.2.1.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.1.exe)** |
 | 全部平台 / 其他版本 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows 安裝程式尚未做程式碼簽署，首次執行 SmartScreen 可能攔截，

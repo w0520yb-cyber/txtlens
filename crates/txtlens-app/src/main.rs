@@ -5,6 +5,7 @@
 
 mod app;
 mod fonts;
+mod highlight;
 mod markdown;
 mod source;
 mod update;

@@ -18,7 +18,7 @@
 #define AppName "TxtLens"
 ; CI may inject the tag version: ISCC.exe /DAppVersion=1.2.3 ...
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 ; TODO(发布前): replace with the real publisher name once naming is settled.
 #define AppPublisher "TxtLens Contributors"
@@ -101,6 +101,9 @@ Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".sh"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".bat"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".ps1"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".dml"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".ddl"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"; ValueType: string; ValueName: ".sql"; ValueData: ""
 ; 2) ProgId + OpenWithProgids per extension (list entry only;
 ; the extension default value is NOT written here, so an
 ; existing UserChoice / default app is left untouched).
@@ -129,6 +132,9 @@ Root: HKCU; Subkey: "Software\Classes\.css\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.sh\OpenWithProgids"; ValueType: string; ValueName: "TxtLens.TextFile"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.bat\OpenWithProgids"; ValueType: string; ValueName: "TxtLens.TextFile"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.ps1\OpenWithProgids"; ValueType: string; ValueName: "TxtLens.TextFile"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.dml\OpenWithProgids"; ValueType: string; ValueName: "TxtLens.TextFile"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.ddl\OpenWithProgids"; ValueType: string; ValueName: "TxtLens.TextFile"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.sql\OpenWithProgids"; ValueType: string; ValueName: "TxtLens.TextFile"; ValueData: ""; Flags: uninsdeletevalue
 ; --- Optional task (unchecked by default): also make TxtLens
 ; the default for .txt/.log/.md by writing the extension
 ; default value. Note: on Windows 10/11 a user's explicit

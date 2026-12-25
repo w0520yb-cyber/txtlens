@@ -30,7 +30,7 @@
 
 | Platform | Download |
 |---|---|
-| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.2.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.0.exe)** |
+| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.2.1.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.1.exe)** |
 | All platforms / other versions | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > The Windows installer is not code-signed yet, so SmartScreen may warn on
@@ -65,6 +65,7 @@ You get one continuous, editable document — whether it is 2 KB or 2 GB.
 - **Multi-tab** — opening a file adds a tab instead of replacing the
   current one; same-file deduplication, unsaved dot, close confirmation,
   `Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`, new empty tab with save-as.
+- **SQL syntax highlighting** — `.sql`/`.ddl`/`.dml` files get keyword/string/number/comment coloring (visible lines only, huge files stay fast), and TxtLens appears in the Open With menu for them.
 - **Markdown preview** — `.md` files open in a rendered preview
   automatically (`Ctrl+Shift+V` toggles back to editing): headings, lists,
   quotes, code blocks, tables and links. Oversized files stay in edit mode.
