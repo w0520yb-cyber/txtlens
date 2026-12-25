@@ -1,0 +1,13 @@
+[package]
+name = "txtlens-gpui"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+description = "TxtLens GPUI shell (migration phase 1, parallel to the egui app)"
+
+[dependencies]
+txtlens-core = { path = "../txtlens-core" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+rfd = "0.15"
+anyhow = "1"

@@ -1,1 +1,1 @@
-{"version": "0.2.4", "notes": "0.2.4 安装器换 NSIS 品牌定制：欢迎横幅、中文界面、完成页一键运行；安装位置与右键打开方式注册不变，覆盖升级自动关闭旧进程。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.4.exe", "published_at": "2026-12-25"}
+{"version": "0.3.0", "notes": "0.3.0 高频功能：最近文件（空状态页+文件菜单）、Ctrl+H 查找替换（全部替换一次撤销、百万上限保护）、日志尾随（追加自动滚动、截断轮转重载）、设置持久化（深色/字号/行号）、可自定义快捷键（帮助→快捷键，录制+冲突检测）。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.3.0.exe", "published_at": "2026-12-25"}

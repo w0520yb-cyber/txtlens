@@ -16,7 +16,9 @@ use eframe::egui::{
 
 use crate::fonts;
 use crate::highlight::{Language, TokenKind};
+use crate::keybind::{Action, Binding};
 use crate::markdown::{self, Block as MdBlock};
+use crate::prefs::{self, RecentEntry, Settings};
 use crate::source::{CoreSource, EmptySource, Hit, MemorySource, Pos, TextSource};
 use crate::update::{self, CheckOutcome, DownloadError, DownloadProgress, Manifest, UpdateState};
 
@@ -25,6 +27,8 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 搜索命中缓存上限；超大日志里 ERROR 可能有几百万处，只缓存前段。
 const SEARCH_LIMIT: usize = 100_000;
+/// 全部替换上限保护：命中超过此数拒绝执行（文档不修改）。
+const REPLACE_LIMIT: usize = 1_000_000;
 
 const DEFAULT_FONT_SIZE: f32 = 14.5;
 /// 紧凑布局（0.1.7 真机反馈收紧留白，接近 macOS 文本编辑密度）。
@@ -215,6 +219,12 @@ struct PendingSearch {
     jump_dir: i32,
 }
 
+struct PendingReplace {
+    rx: Receiver<Result<usize, String>>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU8>,
+}
+
 /// 应用内下载安装包的后台消息。
 enum DownloadMsg {
     Progress(DownloadProgress),
@@ -244,6 +254,12 @@ struct TabState {
     find_cache: Option<(String, Vec<Hit>)>,
     find_current: Option<usize>,
     find_pending: Option<PendingSearch>,
+    replace_text: String,
+    replace_open: bool,
+    /// 日志尾随开关与暂停态（用户上滚暂停、滚回底部恢复）。
+    tail: bool,
+    tail_paused: bool,
+    tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     md_preview: bool,
     md_blocks: Option<Vec<MdBlock>>,
     message: String,
@@ -264,6 +280,11 @@ impl TabState {
             find_cache: None,
             find_current: None,
             find_pending: None,
+            replace_text: String::new(),
+            replace_open: false,
+            tail: false,
+            tail_paused: false,
+            tail_stamp: None,
             md_preview: false,
             md_blocks: None,
             message,
@@ -392,6 +413,19 @@ pub struct TxtLensApp {
     layout_count: u64,
     digit_w_cache: Option<f32>,
     drag_mode: DragMode,
+    replace_text: String,
+    replace_open: bool,
+    replace_pending: Option<PendingReplace>,
+    tail: bool,
+    tail_paused: bool,
+    tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    tail_last_poll: Option<std::time::Instant>,
+    recent: Vec<RecentEntry>,
+    settings: Settings,
+    shortcuts_open: bool,
+    shortcuts_filter: String,
+    recording: Option<Action>,
+    conflict_pending: Option<(Action, Binding, Action)>,
 }
 
 impl TxtLensApp {
@@ -400,10 +434,21 @@ impl TxtLensApp {
         source: Box<dyn TextSource>,
         message: String,
     ) -> Self {
-        let dark = system_dark().unwrap_or(false);
+        let settings = prefs::load_settings();
+        let dark = settings
+            .dark
+            .unwrap_or_else(|| system_dark().unwrap_or(false));
         apply_theme(&cc.egui_ctx, dark);
         let font_status = fonts::install_fonts(&cc.egui_ctx);
-        Self::with_defaults(source, message, dark, font_status)
+        let mut app = Self::with_defaults(source, message, dark, font_status);
+        app.font_size = clamp_font_size(settings.font_size);
+        app.show_line_numbers = settings.show_line_numbers;
+        app.settings = settings;
+        app.recent = prefs::load_recent();
+        if let Some(path) = app.source.file_path_owned() {
+            app.record_recent(path);
+        }
+        app
     }
 
     fn with_defaults(
@@ -462,6 +507,19 @@ impl TxtLensApp {
             layout_count: 0,
             digit_w_cache: None,
             drag_mode: DragMode::None,
+            replace_text: String::new(),
+            replace_open: false,
+            replace_pending: None,
+            tail: false,
+            tail_paused: false,
+            tail_stamp: None,
+            tail_last_poll: None,
+            recent: Vec::new(),
+            settings: Settings::default(),
+            shortcuts_open: false,
+            shortcuts_filter: String::new(),
+            recording: None,
+            conflict_pending: None,
         }
     }
 
@@ -882,6 +940,11 @@ impl TxtLensApp {
             find_cache: self.find_cache.take(),
             find_current: self.find_current,
             find_pending: self.find_pending.take(),
+            replace_text: std::mem::take(&mut self.replace_text),
+            replace_open: self.replace_open,
+            tail: self.tail,
+            tail_paused: self.tail_paused,
+            tail_stamp: self.tail_stamp,
             md_preview: self.md_preview,
             md_blocks: self.md_blocks.take(),
             message: std::mem::take(&mut self.message),
@@ -905,6 +968,11 @@ impl TxtLensApp {
         self.find_cache = state.find_cache;
         self.find_current = state.find_current;
         self.find_pending = state.find_pending;
+        self.replace_text = state.replace_text;
+        self.replace_open = state.replace_open;
+        self.tail = state.tail;
+        self.tail_paused = state.tail_paused;
+        self.tail_stamp = state.tail_stamp;
         self.md_preview = state.md_preview;
         self.md_blocks = state.md_blocks;
         self.message = state.message;
@@ -945,10 +1013,27 @@ impl TxtLensApp {
         self.source.is_dirty() || self.tabs.iter().flatten().any(|t| t.source.is_dirty())
     }
 
+    fn record_recent(&mut self, path: PathBuf) {
+        prefs::push_recent(&mut self.recent, path, update::now_unix());
+        prefs::save_recent(&self.recent);
+    }
+
+    fn persist_settings(&mut self) {
+        // dark 仅在用户手动切换时写入（菜单处设置），否则保持 None 跟随系统。
+        self.settings.font_size = self.font_size;
+        self.settings.show_line_numbers = self.show_line_numbers;
+        prefs::save_settings(&self.settings);
+    }
+
+    fn shortcut_label(&self, action: Action) -> String {
+        self.settings.keybindings.primary_display(action)
+    }
+
     /// 在新标签打开文件；已打开则切到已有标签，不替换当前文档。
     fn open_path(&mut self, path: PathBuf) {
         if let Some(idx) = find_tab_by_path(&self.tab_paths(), &path) {
             self.switch_tab(idx);
+            self.record_recent(path.clone());
             self.message = format!("已切换到 {}", path.display());
             return;
         }
@@ -963,6 +1048,7 @@ impl TxtLensApp {
                 }
                 let message = format!("已打开 {}", path.display());
                 self.load_state(TabState::fresh(Box::new(src), message));
+                self.record_recent(path.clone());
                 // .md/.markdown 自动识别并进入预览（超大文件停留编辑并提示）。
                 self.auto_md_preview();
             }
@@ -1274,6 +1360,9 @@ impl TxtLensApp {
     fn set_font_size(&mut self, size: f32) {
         let old_row = self.row_height();
         self.font_size = clamp_font_size(size);
+        if (self.settings.font_size - self.font_size).abs() > f32::EPSILON {
+            self.persist_settings();
+        }
         // 保持视口顶部行不变，避免缩放时画面跳走。
         let top_line = self.scroll_offset / old_row as f64;
         self.scroll_offset = top_line * self.row_height() as f64;
@@ -1297,6 +1386,7 @@ impl TxtLensApp {
             {
                 match self.source.save_as(&path) {
                     Ok(()) => {
+                        self.record_recent(path.clone());
                         self.message = format!("已保存 {}", path.display());
                         if self.is_markdown() {
                             self.auto_md_preview();
@@ -1501,6 +1591,183 @@ impl TxtLensApp {
         }
     }
 
+    // ---- 查找替换 ----
+
+    fn open_replace(&mut self) {
+        self.replace_open = true;
+        self.open_find();
+    }
+
+    /// 替换当前命中并跳到下一处；无当前命中则先定位下一处。
+    fn replace_current(&mut self) {
+        if self.find_text.is_empty() || !self.source.is_editable() {
+            return;
+        }
+        let hit = self
+            .find_current
+            .and_then(|idx| {
+                self.find_cache
+                    .as_ref()
+                    .and_then(|(_, hits)| hits.get(idx).copied())
+            })
+            .filter(|h| (h.line, h.col) == self.cursor);
+        let Some(hit) = hit else {
+            self.find_step(1);
+            return;
+        };
+        let needle_chars = self.find_text.chars().count();
+        let end = (hit.line, hit.col + needle_chars);
+        let replacement = self.replace_text.clone();
+        self.before_edit();
+        match self
+            .source
+            .replace_range((hit.line, hit.col), end, &replacement)
+        {
+            Ok(()) => {
+                self.cursor = advance_pos((hit.line, hit.col), &replacement);
+                self.anchor = None;
+                self.goal_col = self.cursor.1;
+                self.message = "已替换 1 处".to_owned();
+                // 刷新命中并定位下一处。
+                self.start_search(1);
+            }
+            Err(e) => self.message = format!("替换失败：{e}"),
+        }
+    }
+
+    fn replace_all(&mut self) {
+        if self.find_text.is_empty() || !self.source.is_editable() || self.replace_pending.is_some()
+        {
+            return;
+        }
+        self.before_edit();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU8::new(0));
+        self.source.spawn_replace_all(
+            self.find_text.clone(),
+            self.replace_text.clone(),
+            REPLACE_LIMIT,
+            Arc::clone(&cancel),
+            Arc::clone(&progress),
+            tx,
+        );
+        self.replace_pending = Some(PendingReplace {
+            rx,
+            cancel,
+            progress,
+        });
+    }
+
+    fn poll_replace(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.replace_pending else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(Ok(n)) => {
+                self.replace_pending = None;
+                self.cursor = self.clamp_pos(self.cursor);
+                self.anchor = None;
+                self.message = format!("已全部替换 {n} 处（一次撤销可还原）");
+                self.start_search(0);
+            }
+            Ok(Err(e)) => {
+                self.replace_pending = None;
+                self.message = e;
+                self.start_search(0);
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.replace_pending = None;
+                self.message = "全部替换失败：后台线程异常退出".to_owned();
+            }
+        }
+    }
+
+    // ---- 日志尾随 ----
+
+    fn toggle_tail(&mut self) {
+        self.tail = !self.tail;
+        self.tail_paused = false;
+        self.tail_stamp = self.file_stamp();
+        if self.tail {
+            self.scroll_offset = self.max_offset();
+            self.message = "尾随已开启：文件追加时自动滚到底部".to_owned();
+        } else {
+            self.message = "尾随已关闭".to_owned();
+        }
+    }
+
+    fn file_stamp(&self) -> Option<(u64, Option<std::time::SystemTime>)> {
+        let path = self.source.file_path_owned()?;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
+    }
+
+    /// 每 500ms 轮询 mtime+size（不引入 notify 依赖）；追加增量索引、
+    /// 截断/轮转重载，未保存修改时绝不覆盖。
+    fn poll_tail(&mut self, ctx: &egui::Context) {
+        if !self.tail {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let now = std::time::Instant::now();
+        if self
+            .tail_last_poll
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(450))
+        {
+            return;
+        }
+        self.tail_last_poll = Some(now);
+        let Some(stamp) = self.file_stamp() else {
+            return;
+        };
+        if self.tail_stamp == Some(stamp) {
+            return;
+        }
+        let force_reload = self.tail_stamp.is_some_and(|(size, _)| size == stamp.0);
+        self.tail_stamp = Some(stamp);
+        if self.source.is_dirty() {
+            if !self.tail_paused {
+                self.message = "文件已变化，但有未保存修改，尾随未覆盖".to_owned();
+            }
+            return;
+        }
+        self.cancel_search(false);
+        match self.source.refresh_external(force_reload) {
+            Ok(txtlens_core::RefreshOutcome::Unchanged) => {}
+            Ok(outcome) => {
+                self.find_cache = None;
+                self.find_current = None;
+                self.cursor = self.clamp_pos(self.cursor);
+                if !self.tail_paused {
+                    self.scroll_offset = self.max_offset();
+                }
+                self.message = match outcome {
+                    txtlens_core::RefreshOutcome::Appended { .. } => {
+                        format!("尾随：已追加，共 {} 行", self.source.line_count())
+                    }
+                    txtlens_core::RefreshOutcome::Reloaded => {
+                        "尾随：文件已截断/轮转，已重载".to_owned()
+                    }
+                    txtlens_core::RefreshOutcome::Unchanged => String::new(),
+                };
+            }
+            Err(e) => {
+                self.message = format!("尾随刷新失败：{e}");
+            }
+        }
+    }
+
+    /// 用户滚动后更新尾随暂停态：上滚暂停、滚回底部恢复。
+    fn note_user_scroll(&mut self) {
+        if self.tail {
+            self.tail_paused = self.scroll_offset < self.max_offset() - 1.0;
+        }
+    }
+
     // ---- 输入 ----
 
     fn handle_events(&mut self, ctx: &egui::Context) {
@@ -1515,11 +1782,19 @@ impl TxtLensApp {
                     pressed: true,
                     modifiers,
                     ..
-                } => self.handle_key(key, modifiers),
+                } => {
+                    if self.recording.is_some() {
+                        self.capture_recording(key, modifiers);
+                    } else {
+                        self.handle_key(key, modifiers);
+                    }
+                }
                 Event::Text(_) if self.md_preview && !self.find_focused => {
                     self.message = MD_PREVIEW_HINT.to_owned();
                 }
-                Event::Text(text) if !self.find_focused && !self.md_preview => {
+                Event::Text(text)
+                    if !self.find_focused && !self.md_preview && !self.shortcuts_open =>
+                {
                     // 控制字符不插入（回车/Tab 走 Key 事件）。
                     let text: String = text.chars().filter(|c| !c.is_control()).collect();
                     self.insert_text(&text);
@@ -1527,19 +1802,23 @@ impl TxtLensApp {
                 Event::Ime(_) if self.md_preview && !self.find_focused => {
                     self.message = MD_PREVIEW_HINT.to_owned();
                 }
-                Event::Ime(ime) if !self.find_focused && !self.md_preview => match ime {
-                    ImeEvent::Commit(text) => {
-                        self.ime_preedit.clear();
-                        self.insert_text(&text);
+                Event::Ime(ime)
+                    if !self.find_focused && !self.md_preview && !self.shortcuts_open =>
+                {
+                    match ime {
+                        ImeEvent::Commit(text) => {
+                            self.ime_preedit.clear();
+                            self.insert_text(&text);
+                        }
+                        ImeEvent::Preedit(text) => self.ime_preedit = text,
+                        ImeEvent::Enabled => {}
+                        ImeEvent::Disabled => self.ime_preedit.clear(),
                     }
-                    ImeEvent::Preedit(text) => self.ime_preedit = text,
-                    ImeEvent::Enabled => {}
-                    ImeEvent::Disabled => self.ime_preedit.clear(),
-                },
-                Event::Copy if !self.find_focused && !self.md_preview => {
+                }
+                Event::Copy if !self.find_focused && !self.md_preview && !self.shortcuts_open => {
                     self.copy_selection(ctx);
                 }
-                Event::Cut if !self.find_focused && !self.md_preview => {
+                Event::Cut if !self.find_focused && !self.md_preview && !self.shortcuts_open => {
                     if self.copy_selection(ctx) {
                         self.delete_selection();
                     }
@@ -1547,7 +1826,9 @@ impl TxtLensApp {
                 Event::Paste(_) if self.md_preview && !self.find_focused => {
                     self.message = MD_PREVIEW_HINT.to_owned();
                 }
-                Event::Paste(text) if !self.find_focused && !self.md_preview => {
+                Event::Paste(text)
+                    if !self.find_focused && !self.md_preview && !self.shortcuts_open =>
+                {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     self.insert_text(&text);
                 }
@@ -1556,94 +1837,55 @@ impl TxtLensApp {
         }
     }
 
-    fn handle_key(&mut self, key: Key, modifiers: Modifiers) {
-        // 标签快捷键在编辑/预览模式都生效。
-        if modifiers.command {
-            match key {
-                Key::W => {
-                    self.request_close_tab(self.active_tab);
-                    return;
-                }
-                Key::N => {
-                    self.new_tab();
-                    return;
-                }
-                Key::Tab => {
-                    let n = self.tabs.len();
-                    if n > 1 {
-                        let next = if modifiers.shift {
-                            (self.active_tab + n - 1) % n
-                        } else {
-                            (self.active_tab + 1) % n
-                        };
-                        self.switch_tab(next);
-                    }
-                    return;
-                }
-                Key::Num1
-                | Key::Num2
-                | Key::Num3
-                | Key::Num4
-                | Key::Num5
-                | Key::Num6
-                | Key::Num7
-                | Key::Num8
-                | Key::Num9 => {
-                    let idx = match key {
-                        Key::Num1 => 0,
-                        Key::Num2 => 1,
-                        Key::Num3 => 2,
-                        Key::Num4 => 3,
-                        Key::Num5 => 4,
-                        Key::Num6 => 5,
-                        Key::Num7 => 6,
-                        Key::Num8 => 7,
-                        _ => 8,
-                    };
-                    if idx < self.tabs.len() {
-                        self.switch_tab(idx);
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-        // Markdown 预览：只放行切换/保存/字号，编辑快捷键不误触。
-        if self.md_preview {
-            if (modifiers.command && modifiers.shift && key == Key::V) || key == Key::Escape {
-                self.exit_md_preview();
-            } else if modifiers.command {
-                match key {
-                    Key::S => self.save(),
-                    Key::Plus | Key::Equals => self.set_font_size(self.font_size + 1.0),
-                    Key::Minus => self.set_font_size(self.font_size - 1.0),
-                    Key::Num0 => self.set_font_size(DEFAULT_FONT_SIZE),
-                    _ => {}
-                }
-            }
+    /// 录制模式捕获组合键：Esc 取消；无修饰普通键拒绝；冲突弹覆盖确认。
+    fn capture_recording(&mut self, key: Key, modifiers: Modifiers) {
+        let Some(action) = self.recording else {
+            return;
+        };
+        if key == Key::Escape {
+            self.recording = None;
             return;
         }
-        if modifiers.command && modifiers.shift && key == Key::V {
-            self.toggle_md_preview();
+        // egui 不为纯修饰键发 Key 事件，无需过滤。
+        let binding = Binding::from_event(key, modifiers);
+        if !binding.is_bindable() {
+            self.message = "快捷键需带 Ctrl/Cmd 或 Alt（或功能键），避免劫持打字".to_owned();
             return;
         }
-        if modifiers.command {
-            match key {
-                Key::F => self.open_find(),
-                Key::O => self.open_dialog(),
-                Key::S => self.save(),
-                Key::Plus | Key::Equals => self.set_font_size(self.font_size + 1.0),
-                Key::Minus => self.set_font_size(self.font_size - 1.0),
-                Key::Num0 => self.set_font_size(DEFAULT_FONT_SIZE),
-                Key::Z if !self.find_focused => {
-                    if modifiers.shift {
-                        self.redo();
-                    } else {
-                        self.undo();
-                    }
+        self.recording = None;
+        match self
+            .settings
+            .keybindings
+            .set_binding(action, binding, false)
+        {
+            Ok(()) => {
+                self.persist_settings();
+                self.message = format!("「{}」已设为 {}", action.label(), binding.display());
+            }
+            Err(other) => {
+                self.conflict_pending = Some((action, binding, other));
+            }
+        }
+    }
+
+    fn run_action(&mut self, action: Action, shift: bool) {
+        match action {
+            Action::NewTab => self.new_tab(),
+            Action::Open => self.open_dialog(),
+            Action::Save => self.save(),
+            Action::CloseTab => self.request_close_tab(self.active_tab),
+            Action::Undo => {
+                if !self.find_focused {
+                    self.undo();
                 }
-                Key::Y if !self.find_focused => self.redo(),
-                Key::A if !self.find_focused => {
+            }
+            Action::Redo => {
+                if !self.find_focused {
+                    self.redo();
+                }
+            }
+            Action::SelectAll => {
+                if !self.find_focused {
                     let total = self.source.line_count();
                     if total > 0 {
                         self.anchor = Some((0, 0));
@@ -1651,17 +1893,103 @@ impl TxtLensApp {
                         self.goal_col = self.cursor.1;
                     }
                 }
-                Key::Home if !self.find_focused => self.move_cursor((0, 0), modifiers.shift, false),
-                Key::End if !self.find_focused => {
+            }
+            Action::Find => self.open_find(),
+            Action::Replace => self.open_replace(),
+            Action::ToggleMarkdown => self.toggle_md_preview(),
+            Action::ToggleTail => self.toggle_tail(),
+            Action::ZoomIn => self.set_font_size(self.font_size + 1.0),
+            Action::ZoomOut => self.set_font_size(self.font_size - 1.0),
+            Action::ZoomReset => self.set_font_size(DEFAULT_FONT_SIZE),
+            Action::NextTab => {
+                let n = self.tabs.len();
+                if n > 1 {
+                    self.switch_tab((self.active_tab + 1) % n);
+                }
+            }
+            Action::PrevTab => {
+                let n = self.tabs.len();
+                if n > 1 {
+                    self.switch_tab((self.active_tab + n - 1) % n);
+                }
+            }
+            Action::DocStart => {
+                if !self.find_focused {
+                    self.move_cursor((0, 0), shift, false);
+                }
+            }
+            Action::DocEnd => {
+                if !self.find_focused {
                     let total = self.source.line_count();
                     if total > 0 {
                         let last = total - 1;
                         let col = self.line_len(last);
-                        self.move_cursor((last, col), modifiers.shift, false);
+                        self.move_cursor((last, col), shift, false);
                     }
                 }
-                _ => {}
             }
+        }
+    }
+
+    fn handle_key(&mut self, key: Key, modifiers: Modifiers) {
+        // 快捷键一览弹窗打开时只响应 Esc（录制捕获在 handle_events）。
+        if self.shortcuts_open {
+            if key == Key::Escape && self.conflict_pending.is_none() {
+                self.shortcuts_open = false;
+            }
+            return;
+        }
+        // 绑定表查询（自定义快捷键），不再硬编码组合键。
+        // Ctrl/Cmd+1..9 跳标签为固定绑定（不在自定义表内）。
+        if modifiers.command && !modifiers.shift && !modifiers.alt {
+            let tab_idx = match key {
+                Key::Num1 => Some(0),
+                Key::Num2 => Some(1),
+                Key::Num3 => Some(2),
+                Key::Num4 => Some(3),
+                Key::Num5 => Some(4),
+                Key::Num6 => Some(5),
+                Key::Num7 => Some(6),
+                Key::Num8 => Some(7),
+                Key::Num9 => Some(8),
+                _ => None,
+            };
+            if let Some(idx) = tab_idx {
+                if idx < self.tabs.len() {
+                    self.switch_tab(idx);
+                }
+                return;
+            }
+        }
+        let binding = Binding::from_event(key, modifiers);
+        if let Some(action) = self.settings.keybindings.action_for(binding) {
+            // Markdown 预览：只放行切换/保存/字号/查找替换，编辑动作不误触。
+            if self.md_preview
+                && !matches!(
+                    action,
+                    Action::ToggleMarkdown
+                        | Action::Save
+                        | Action::ZoomIn
+                        | Action::ZoomOut
+                        | Action::ZoomReset
+                        | Action::NewTab
+                        | Action::CloseTab
+                        | Action::NextTab
+                        | Action::PrevTab
+                )
+            {
+                return;
+            }
+            self.run_action(action, modifiers.shift);
+            return;
+        }
+        if self.md_preview {
+            if key == Key::Escape {
+                self.exit_md_preview();
+            }
+            return;
+        }
+        if modifiers.command || modifiers.alt {
             return;
         }
         if self.find_focused {
@@ -2206,48 +2534,101 @@ impl TxtLensApp {
                     egui::menu::bar(ui, |ui| {
                 ui.menu_button("文件", |ui| {
                     menu_dropdown_setup(ui);
-                    if menu_row(ui, "新建标签", "Ctrl+N", true) {
+                    if menu_row(ui, "新建标签", &self.shortcut_label(Action::NewTab), true) {
                         ui.close_menu();
                         self.new_tab();
                     }
-                    if menu_row(ui, "打开…", "Ctrl+O", true) {
+                    if menu_row(ui, "打开…", &self.shortcut_label(Action::Open), true) {
                         ui.close_menu();
                         self.open_dialog();
                     }
-                    if menu_row(ui, "保存", "Ctrl+S", true) {
+                    // 最近文件子菜单（失效文件点击移除）。
+                    let recent = self.recent.clone();
+                    let mut open_recent: Option<PathBuf> = None;
+                    let mut remove_recent: Option<PathBuf> = None;
+                    let mut clear_recent = false;
+                    ui.menu_button("最近文件", |ui| {
+                        menu_dropdown_setup(ui);
+                        if recent.is_empty() {
+                            menu_row(ui, "（无最近文件）", "", false);
+                        }
+                        for entry in &recent {
+                            let name = entry
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| entry.path.display().to_string());
+                            let exists = entry.path.is_file();
+                            let label = if exists { name } else { format!("{name}（已失效）") };
+                            if menu_row(ui, &label, "", exists) {
+                                ui.close_menu();
+                                open_recent = Some(entry.path.clone());
+                            }
+                            if !exists {
+                                // 失效项提供移除入口（同名行下方小字不可点，改用菜单行）。
+                                if menu_row(ui, "　移除失效记录", "", true) {
+                                    ui.close_menu();
+                                    remove_recent = Some(entry.path.clone());
+                                }
+                            }
+                        }
+                        if !recent.is_empty() {
+                            ui.separator();
+                            if menu_row(ui, "清除最近记录", "", true) {
+                                ui.close_menu();
+                                clear_recent = true;
+                            }
+                        }
+                    });
+                    if let Some(path) = open_recent {
+                        self.open_path(path);
+                    }
+                    if let Some(path) = remove_recent {
+                        self.recent.retain(|e| e.path != path);
+                        prefs::save_recent(&self.recent);
+                    }
+                    if clear_recent {
+                        self.recent.clear();
+                        prefs::save_recent(&self.recent);
+                    }
+                    if menu_row(ui, "保存", &self.shortcut_label(Action::Save), true) {
                         ui.close_menu();
                         self.save();
                     }
-                    if menu_row(ui, "关闭标签", "Ctrl+W", true) {
+                    if menu_row(ui, "关闭标签", &self.shortcut_label(Action::CloseTab), true) {
                         ui.close_menu();
                         self.request_close_tab(self.active_tab);
                     }
                 });
                 ui.menu_button("编辑", |ui| {
                     menu_dropdown_setup(ui);
-                    if menu_row(ui, "撤销", "Ctrl+Z", true) {
+                    if menu_row(ui, "撤销", &self.shortcut_label(Action::Undo), true) {
                         ui.close_menu();
                         self.undo();
                     }
-                    if menu_row(ui, "重做", "Ctrl+Y", true) {
+                    if menu_row(ui, "重做", &self.shortcut_label(Action::Redo), true) {
                         ui.close_menu();
                         self.redo();
                     }
                     ui.separator();
-                    if menu_row(ui, "查找", "Ctrl+F", true) {
+                    if menu_row(ui, "查找", &self.shortcut_label(Action::Find), true) {
                         ui.close_menu();
                         self.open_find();
+                    }
+                    if menu_row(ui, "查找替换", &self.shortcut_label(Action::Replace), true) {
+                        ui.close_menu();
+                        self.open_replace();
                     }
                 });
                 ui.menu_button("视图", |ui| {
                     menu_dropdown_setup(ui);
-                    if menu_row(ui, "放大字号", "Ctrl++", true) {
+                    if menu_row(ui, "放大字号", &self.shortcut_label(Action::ZoomIn), true) {
                         self.set_font_size(self.font_size + 1.0);
                     }
-                    if menu_row(ui, "缩小字号", "Ctrl+-", true) {
+                    if menu_row(ui, "缩小字号", &self.shortcut_label(Action::ZoomOut), true) {
                         self.set_font_size(self.font_size - 1.0);
                     }
-                    if menu_row(ui, "恢复字号", "Ctrl+0", true) {
+                    if menu_row(ui, "恢复字号", &self.shortcut_label(Action::ZoomReset), true) {
                         self.set_font_size(DEFAULT_FONT_SIZE);
                     }
                     ui.separator();
@@ -2256,7 +2637,7 @@ impl TxtLensApp {
                     } else {
                         "　Markdown 预览"
                     };
-                    if menu_row(ui, md_label, "Ctrl+Shift+V", self.is_markdown()) {
+                    if menu_row(ui, md_label, &self.shortcut_label(Action::ToggleMarkdown), self.is_markdown()) {
                         ui.close_menu();
                         self.toggle_md_preview();
                     }
@@ -2267,6 +2648,7 @@ impl TxtLensApp {
                     };
                     if menu_row(ui, ln_label, "", true) {
                         self.show_line_numbers = !self.show_line_numbers;
+                        self.persist_settings();
                     }
                     let dark_label = if self.dark {
                         "✓ 深色模式"
@@ -2275,10 +2657,25 @@ impl TxtLensApp {
                     };
                     if menu_row(ui, dark_label, "", true) {
                         self.dark = !self.dark;
+                        self.settings.dark = Some(self.dark);
+                        self.persist_settings();
+                    }
+                    let tail_label = if self.tail {
+                        "✓ 日志尾随"
+                    } else {
+                        "　日志尾随"
+                    };
+                    if menu_row(ui, tail_label, &self.shortcut_label(Action::ToggleTail), self.source.file_path_owned().is_some()) {
+                        ui.close_menu();
+                        self.toggle_tail();
                     }
                 });
                 ui.menu_button("帮助", |ui| {
                     menu_dropdown_setup(ui);
+                    if menu_row(ui, "快捷键", "", true) {
+                        ui.close_menu();
+                        self.shortcuts_open = true;
+                    }
                     if menu_row(ui, "检查更新", "", true) {
                         ui.close_menu();
                         self.start_update_check(ctx, true);
@@ -2584,6 +2981,55 @@ impl TxtLensApp {
                             self.close_find(ctx);
                         }
                     });
+                    if self.replace_open {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("⇄").size(14.0).color(pal.gutter_text));
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.replace_text)
+                                    .hint_text("替换为")
+                                    .font(FontId::proportional(14.0))
+                                    .desired_width(180.0),
+                            );
+                            if resp.has_focus() {
+                                self.find_focused = true;
+                            }
+                            let editable = self.source.is_editable() && !self.find_text.is_empty();
+                            if ui
+                                .add_enabled(
+                                    editable && self.replace_pending.is_none(),
+                                    egui::Button::new("替换"),
+                                )
+                                .on_hover_text("替换当前命中并跳到下一处")
+                                .clicked()
+                            {
+                                self.replace_current();
+                            }
+                            if ui
+                                .add_enabled(
+                                    editable && self.replace_pending.is_none(),
+                                    egui::Button::new("全部替换"),
+                                )
+                                .on_hover_text("一次撤销可全部还原")
+                                .clicked()
+                            {
+                                self.replace_all();
+                            }
+                        });
+                        if let Some(pending) = &self.replace_pending {
+                            let pct = pending.progress.load(Ordering::Relaxed);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("全部替换中… {pct}%"))
+                                        .size(12.0)
+                                        .color(pal.secondary),
+                                );
+                                if ui.button("取消").clicked() {
+                                    pending.cancel.store(true, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    }
                 });
             });
         // 弹窗内快捷键：Enter/Shift+Enter 跳转，Esc 关闭（焦点还给编辑区）。
@@ -2680,6 +3126,9 @@ impl TxtLensApp {
     fn empty_state_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
         let mut open = false;
         let mut new_tab = false;
+        let mut open_recent: Option<PathBuf> = None;
+        let mut remove_recent: Option<PathBuf> = None;
+        let recent = self.recent.clone();
         CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg))
             .show(ctx, |ui| {
@@ -2751,15 +3200,260 @@ impl TxtLensApp {
                 painter.text(
                     Pos2::new(center.x, center.y + 124.0),
                     Align2::CENTER_CENTER,
-                    "Ctrl+F 查找 · Ctrl+Shift+V Markdown 预览 · 拖放文件到窗口打开",
+                    "Ctrl+F 查找 · Ctrl+H 替换 · 拖放文件到窗口打开",
                     FontId::proportional(12.0),
                     pal.secondary,
                 );
+                // 最近文件列表（最多显示 6 条，失效灰显、点击移除）。
+                if !recent.is_empty() {
+                    let list_w = 520.0f32.min(rect.width() - 48.0);
+                    let x0 = center.x - list_w / 2.0;
+                    let mut y = center.y + 152.0;
+                    painter.text(
+                        Pos2::new(x0, y),
+                        Align2::LEFT_CENTER,
+                        "最近文件",
+                        FontId::proportional(12.0),
+                        pal.secondary,
+                    );
+                    y += 18.0;
+                    for (i, entry) in recent.iter().take(6).enumerate() {
+                        let row = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(list_w, 34.0));
+                        let resp = ui.interact(row, ui.id().with(("recent", i)), Sense::click());
+                        if resp.hovered() {
+                            painter.rect_filled(row, 8.0, pal.input_bg);
+                        }
+                        let exists = entry.path.is_file();
+                        let name = entry
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| entry.path.display().to_string());
+                        let name_color = if exists { pal.text } else { pal.gutter_text };
+                        painter.text(
+                            Pos2::new(x0 + 12.0, y + 10.0),
+                            Align2::LEFT_CENTER,
+                            if exists {
+                                name
+                            } else {
+                                format!("{name}（已失效，点击移除）")
+                            },
+                            FontId::proportional(13.0),
+                            name_color,
+                        );
+                        painter.text(
+                            Pos2::new(x0 + 12.0, y + 25.0),
+                            Align2::LEFT_CENTER,
+                            entry.path.display().to_string(),
+                            FontId::proportional(11.0),
+                            pal.secondary,
+                        );
+                        if resp.clicked() {
+                            if exists {
+                                open_recent = Some(entry.path.clone());
+                            } else {
+                                remove_recent = Some(entry.path.clone());
+                            }
+                        }
+                        y += 38.0;
+                    }
+                }
             });
+        if let Some(path) = open_recent {
+            self.open_path(path);
+            return;
+        }
+        if let Some(path) = remove_recent {
+            self.recent.retain(|e| e.path != path);
+            prefs::save_recent(&self.recent);
+            return;
+        }
         if open {
             self.open_dialog();
         } else if new_tab {
             self.new_tab();
+        }
+    }
+
+    /// 快捷键一览弹窗：分组、可搜索、点击修改录制、冲突覆盖确认、恢复默认。
+    fn shortcuts_ui(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_open {
+            return;
+        }
+        let pal = palette(self.dark);
+        let mut close = false;
+        let mut start_record: Option<Action> = None;
+        let mut reset = false;
+        let mut resolve_conflict: Option<bool> = None; // true 覆盖 / false 取消
+        modal_card(ctx, self.dark, "shortcuts", 520.0, |ui| {
+            dialog_title(ui, &pal, "快捷键");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shortcuts_filter)
+                        .hint_text("搜索动作或快捷键")
+                        .desired_width(300.0),
+                );
+                if secondary_button(ui, &pal, "恢复默认").clicked() {
+                    reset = true;
+                }
+                if secondary_button(ui, &pal, "关闭").clicked() {
+                    close = true;
+                }
+            });
+            if let Some(action) = self.recording {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "正在录制「{}」：请按下新组合键（Esc 取消）",
+                        action.label()
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(pal.accent),
+                );
+            }
+            if let Some((action, binding, other)) = self.conflict_pending {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} 已被「{}」占用，覆盖后「{}」将解绑。",
+                        binding.display(),
+                        other.label(),
+                        other.label()
+                    ))
+                    .size(13.0)
+                    .color(pal.error),
+                );
+                ui.horizontal(|ui| {
+                    if primary_button(ui, &pal, "覆盖").clicked() {
+                        resolve_conflict = Some(true);
+                    }
+                    if secondary_button(ui, &pal, "取消").clicked() {
+                        resolve_conflict = Some(false);
+                    }
+                    let _ = action;
+                });
+            }
+            ui.add_space(8.0);
+            let filter = self.shortcuts_filter.trim().to_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    let mut last_group = "";
+                    for action in Action::ALL {
+                        let bindings: Vec<String> = self
+                            .settings
+                            .keybindings
+                            .bindings(*action)
+                            .iter()
+                            .map(|b| b.display())
+                            .collect();
+                        let binding_text = if bindings.is_empty() {
+                            "（未绑定）".to_owned()
+                        } else {
+                            bindings.join(" / ")
+                        };
+                        if !filter.is_empty()
+                            && !action.label().to_lowercase().contains(&filter)
+                            && !binding_text.to_lowercase().contains(&filter)
+                            && !action.group().contains(&filter)
+                        {
+                            continue;
+                        }
+                        if action.group() != last_group {
+                            last_group = action.group();
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(last_group)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(pal.secondary),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(action.label())
+                                    .size(13.0)
+                                    .color(pal.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let recording = self.recording == Some(*action);
+                                    if ui
+                                        .button(if recording { "录制中…" } else { "修改" })
+                                        .clicked()
+                                    {
+                                        start_record = Some(*action);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(binding_text.clone())
+                                            .size(13.0)
+                                            .color(pal.secondary),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                    // 固定快捷键（不可自定义）。
+                    if filter.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("固定")
+                                .size(12.0)
+                                .strong()
+                                .color(pal.secondary),
+                        );
+                        for (label, keys) in [
+                            ("跳到第 1–9 个标签", "Ctrl+1..9"),
+                            ("移动光标 / 选区", "方向键 · Shift+方向键"),
+                            ("行首 / 行尾", "Home / End"),
+                            ("翻页", "PageUp / PageDown"),
+                            ("查找下一个 / 上一个", "Enter / Shift+Enter"),
+                            ("关闭弹窗", "Esc"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(label).size(13.0).color(pal.text));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(keys)
+                                                .size(13.0)
+                                                .color(pal.secondary),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    }
+                });
+        });
+        if let Some(action) = start_record {
+            self.recording = Some(action);
+            self.conflict_pending = None;
+        }
+        if reset {
+            self.settings.keybindings.reset_defaults();
+            self.recording = None;
+            self.conflict_pending = None;
+            self.persist_settings();
+            self.message = "快捷键已恢复默认".to_owned();
+        }
+        if let Some(overwrite) = resolve_conflict {
+            if let Some((action, binding, _)) = self.conflict_pending.take() {
+                if overwrite {
+                    let _ = self.settings.keybindings.set_binding(action, binding, true);
+                    self.persist_settings();
+                    self.message = format!("「{}」已设为 {}", action.label(), binding.display());
+                }
+            }
+        }
+        if close {
+            self.shortcuts_open = false;
+            self.recording = None;
+            self.conflict_pending = None;
         }
     }
 
@@ -2790,6 +3484,22 @@ impl TxtLensApp {
                                 .strong()
                                 .color(pal.accent),
                         );
+                    }
+                    if self.tail {
+                        let label = if self.tail_paused {
+                            "⏸ 尾随已暂停（滚回底部恢复）"
+                        } else {
+                            "● 尾随中"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(small(label.to_owned(), pal.accent)).frame(false),
+                            )
+                            .on_hover_text("点击关闭尾随")
+                            .clicked()
+                        {
+                            self.toggle_tail();
+                        }
                     }
                     if !self.message.is_empty() {
                         ui.label(small(self.message.clone(), pal.secondary));
@@ -2858,6 +3568,8 @@ impl eframe::App for TxtLensApp {
             self.auto_md_preview();
         }
         self.poll_search(ctx);
+        self.poll_replace(ctx);
+        self.poll_tail(ctx);
         self.poll_update();
         self.poll_download();
         self.menu_bar(ctx);
@@ -2869,6 +3581,7 @@ impl eframe::App for TxtLensApp {
         self.update_dialog_ui(ctx);
         self.info_dialog_ui(ctx);
         self.close_confirm_ui(ctx);
+        self.shortcuts_ui(ctx);
         // 对话框打开时不把打字/快捷键送进编辑区。
         if self.update_dialog.is_none()
             && self.info_dialog.is_none()
@@ -2931,6 +3644,7 @@ impl eframe::App for TxtLensApp {
                     } else if delta.y != 0.0 {
                         self.scroll_offset -= delta.y as f64;
                         self.clamp_offset();
+                        self.note_user_scroll();
                     }
                 }
 
@@ -2960,6 +3674,7 @@ impl eframe::App for TxtLensApp {
                         if let Some(pos) = pointer_pos {
                             let frac = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
                             self.scroll_offset = frac as f64 * self.max_offset();
+                            self.note_user_scroll();
                         }
                     }
                 } else if total > 0 && (response.clicked() || response.dragged()) {

@@ -30,7 +30,7 @@
 
 | Platform | Download |
 |---|---|
-| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.2.4.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.4.exe)** |
+| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.3.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.3.0.exe)** |
 | All platforms / other versions | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > The Windows installer is not code-signed yet, so SmartScreen may warn on
@@ -76,6 +76,13 @@ You get one continuous, editable document — whether it is 2 KB or 2 GB.
   without stealing your defaults; in-app update check that shows the
   version and release notes and downloads the installer for you (never
   installs silently).
+- **Recent files, find & replace, log tailing** — recent list on the
+  empty-state page and File menu; `Ctrl+H` replace / replace-all (one undo
+  restores everything, million-hit safety cap); tail mode follows appended
+  log lines with incremental indexing and rotation detection.
+- **Customizable shortcuts & persisted settings** — Help → Shortcuts to
+  rebind keys (conflict detection included); dark mode, font size and line
+  numbers are remembered across launches.
 - **Cross-platform** — one Rust codebase for Windows, macOS and Linux.
 
 Deliberate non-goals: syntax highlighting, plugins, project trees, settings
@@ -122,12 +129,14 @@ Chinese lines, extra-long lines); `bench.py` times the CLI `info` and
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+1..9` | Jump to tab |
 | `Ctrl+F` | Find (Enter = next, Shift+Enter = previous, Esc = close) |
+| `Ctrl+H` | Find & replace |
+| `Ctrl+Shift+T` | Toggle log tailing |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select all / copy / cut / paste |
 | `Ctrl+Shift+V` | Toggle Markdown preview |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 
-On macOS, use `Cmd` instead of `Ctrl`.
+On macOS, use `Cmd` instead of `Ctrl`. All shortcuts are customizable via Help → Shortcuts.
 
 ## Build from source
 

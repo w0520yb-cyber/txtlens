@@ -6,7 +6,9 @@
 mod app;
 mod fonts;
 mod highlight;
+mod keybind;
 mod markdown;
+mod prefs;
 mod source;
 mod update;
 

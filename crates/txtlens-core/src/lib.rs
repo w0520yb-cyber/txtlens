@@ -26,7 +26,7 @@
 use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8};
 use memmap2::Mmap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,6 +37,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub struct SearchHit {
     pub line: usize,
     pub byte_offset: usize,
+}
+
+/// Result of [`Document::refresh_from_disk`] (log tailing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// File unchanged (or document has unsaved edits: never clobbered).
+    Unchanged,
+    /// File grew; only the appended region was indexed.
+    Appended { added_bytes: usize },
+    /// File shrank / rotated / was rewritten; fully reloaded from disk.
+    Reloaded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +103,10 @@ pub struct Document {
     state_id: u64,
     saved_state_id: u64,
     next_state_id: u64,
+    /// Last up-to-4KiB of file content as of open/last refresh; rotation
+    /// guard for tailing (reading the live mmap at refresh time would
+    /// see same-inode rewrites and match itself).
+    tail_fingerprint: Vec<u8>,
 }
 
 impl Document {
@@ -142,7 +157,9 @@ impl Document {
             state_id: 0,
             saved_state_id: 0,
             next_state_id: 1,
+            tail_fingerprint: Vec::new(),
         };
+        doc.tail_fingerprint = doc.current_tail_fingerprint();
         doc.rebuild_line_index();
         Ok(doc)
     }
@@ -574,6 +591,305 @@ impl Document {
         Ok(())
     }
 
+    /// Replace byte range with `text` as a single undoable edit.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str) -> io::Result<()> {
+        if range.start > range.end {
+            return Err(invalid("replace range start is after its end"));
+        }
+        self.check_position(range.start)?;
+        self.check_position(range.end)?;
+        let encoded = self.encode_text(text);
+        if range.is_empty() && encoded.is_empty() {
+            return Ok(());
+        }
+        let before_pieces = self.pieces.clone();
+        let before_len = self.byte_len;
+        let start_idx = self.split_at(range.start);
+        let end_idx = self.split_at(range.end);
+        self.pieces.drain(start_idx..end_idx);
+        if !encoded.is_empty() {
+            let add_start = self.add_buffer.len();
+            self.add_buffer.extend_from_slice(&encoded);
+            self.pieces.insert(
+                start_idx,
+                Piece {
+                    source: Source::Add,
+                    start: add_start,
+                    len: encoded.len(),
+                },
+            );
+        }
+        self.byte_len = self.byte_len - (range.end - range.start) + encoded.len();
+        self.record_edit(before_pieces, before_len);
+        self.rebuild_line_index();
+        Ok(())
+    }
+
+    /// Replace every non-overlapping occurrence of `needle` with
+    /// `replacement` as ONE undoable edit (piece list rebuilt once,
+    /// line index rebuilt once — never per-hit).
+    ///
+    /// Returns `Ok(Some(n))` with the replacement count, `Ok(None)` if
+    /// cancelled before applying (document untouched), and `Err` if the
+    /// hit count would exceed `max_replacements` (document untouched).
+    /// `progress` reports the search-scan percentage like
+    /// [`Document::search_cancellable`].
+    pub fn replace_all(
+        &mut self,
+        needle: &str,
+        replacement: &str,
+        max_replacements: usize,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(u8),
+    ) -> io::Result<Option<usize>> {
+        if needle.is_empty() || max_replacements == 0 {
+            return Ok(Some(0));
+        }
+        let needle_bytes = self.encode_text(needle);
+        if needle_bytes.is_empty() {
+            return Ok(Some(0));
+        }
+        let Some(hits) = self.search_cancellable(needle, max_replacements + 1, cancel, progress)
+        else {
+            return Ok(None);
+        };
+        if hits.len() > max_replacements {
+            return Err(invalid("命中数超过全部替换上限，已取消（文档未修改）"));
+        }
+        if hits.is_empty() {
+            return Ok(Some(0));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let encoded = self.encode_text(replacement);
+        let before_pieces = self.pieces.clone();
+        let before_len = self.byte_len;
+        let add_start = self.add_buffer.len();
+        if !encoded.is_empty() {
+            self.add_buffer.extend_from_slice(&encoded);
+        }
+        // Rebuild pieces: kept segments between hits + replacement pieces
+        // (all referencing the same add-buffer range).
+        let old_pieces = std::mem::take(&mut self.pieces);
+        let mut new_pieces: Vec<Piece> = Vec::with_capacity(hits.len() * 2 + 1);
+        let mut cursor = 0usize; // logical offset kept up to
+        let push_kept = |from: usize, to: usize, pieces: &mut Vec<Piece>| {
+            if from >= to {
+                return;
+            }
+            let mut pos = 0usize;
+            for piece in &old_pieces {
+                let piece_end = pos + piece.len;
+                if piece_end > from && pos < to {
+                    let f = from.max(pos) - pos;
+                    let t = to.min(piece_end) - pos;
+                    pieces.push(Piece {
+                        source: piece.source,
+                        start: piece.start + f,
+                        len: t - f,
+                    });
+                }
+                pos = piece_end;
+                if pos >= to {
+                    break;
+                }
+            }
+        };
+        for hit in &hits {
+            push_kept(cursor, hit.byte_offset, &mut new_pieces);
+            if !encoded.is_empty() {
+                new_pieces.push(Piece {
+                    source: Source::Add,
+                    start: add_start,
+                    len: encoded.len(),
+                });
+            }
+            cursor = hit.byte_offset + needle_bytes.len();
+        }
+        push_kept(cursor, before_len, &mut new_pieces);
+        self.pieces = new_pieces;
+        self.byte_len = before_len - hits.len() * needle_bytes.len() + hits.len() * encoded.len();
+        self.record_edit(before_pieces, before_len);
+        self.rebuild_line_index();
+        Ok(Some(hits.len()))
+    }
+
+    /// Pick up external changes to the file (log tailing). Never touches
+    /// a dirty document. Growth is indexed incrementally (only the
+    /// appended region is scanned; a tail-sample check guards against
+    /// rotation to a larger different file). Shrinkage, same-size
+    /// rewrite (`force_reload`, caller saw mtime change) or a failed
+    /// tail check reloads fully. Content version always advances on
+    /// change so GUI caches invalidate.
+    pub fn refresh_from_disk(&mut self, force_reload: bool) -> io::Result<RefreshOutcome> {
+        if self.is_dirty() {
+            return Ok(RefreshOutcome::Unchanged);
+        }
+        let new_size = std::fs::metadata(&self.path)?.len();
+        if new_size == self.file_size && !force_reload {
+            return Ok(RefreshOutcome::Unchanged);
+        }
+        let clean_single = self.pieces.len() <= 1
+            && self
+                .pieces
+                .first()
+                .is_none_or(|p| p.source == Source::Original && p.start == 0);
+        if new_size > self.file_size && !force_reload && clean_single && self.byte_len > 0 {
+            // Rotation guard: last up-to-4KiB of old content must still be
+            // at the same offset in the grown file.
+            let sample = self.tail_fingerprint.clone();
+            let sample_len = sample.len();
+            let old_len = self.byte_len;
+            let old_count = self.line_count_total;
+            let old_ends_newline = self.ends_with_newline();
+            drop(self.mmap.take());
+            let file = File::open(&self.path)?;
+            let mapped = map_file(&file, new_size)?;
+            let prefix_ok = match &mapped {
+                Some(m) => {
+                    m.len() >= old_len && &m[old_len - sample_len..old_len] == sample.as_slice()
+                }
+                None => false,
+            };
+            if prefix_ok {
+                self.mmap = mapped;
+                self.file_size = new_size;
+                self.byte_len = new_size as usize;
+                self.pieces = vec![Piece {
+                    source: Source::Original,
+                    start: 0,
+                    len: self.byte_len,
+                }];
+                self.index_appended(old_len, old_count, old_ends_newline);
+                self.tail_fingerprint = self.current_tail_fingerprint();
+                self.bump_clean_version();
+                return Ok(RefreshOutcome::Appended {
+                    added_bytes: self.byte_len - old_len,
+                });
+            }
+            // Rotated: fall through to full reload (mmap already dropped).
+            return self.reload_from_disk();
+        }
+        self.reload_from_disk()
+    }
+
+    fn current_tail_fingerprint(&self) -> Vec<u8> {
+        let len = self.byte_len.min(4096);
+        if len == 0 {
+            return Vec::new();
+        }
+        // Read from disk when possible so the fingerprint reflects the
+        // file, not unsaved piece-table edits.
+        if let Ok(mut f) = File::open(&self.path) {
+            if f.seek(SeekFrom::Start((self.file_size as usize - len) as u64))
+                .is_ok()
+            {
+                let mut buf = vec![0u8; len];
+                if f.read_exact(&mut buf).is_ok() {
+                    return buf;
+                }
+            }
+        }
+        self.read_range(self.byte_len - len..self.byte_len)
+    }
+
+    fn reload_from_disk(&mut self) -> io::Result<RefreshOutcome> {
+        let next = self.next_state_id;
+        let path = self.path.clone();
+        drop(self.mmap.take());
+        let mut fresh = Document::open(&path)?;
+        // Keep version monotonic so GUI line caches never alias old content.
+        fresh.state_id = next;
+        fresh.saved_state_id = next;
+        fresh.next_state_id = next + 1;
+        *self = fresh;
+        Ok(RefreshOutcome::Reloaded)
+    }
+
+    fn bump_clean_version(&mut self) {
+        let id = self.next_state_id;
+        self.next_state_id += 1;
+        self.state_id = id;
+        self.saved_state_id = id;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    fn ends_with_newline(&self) -> bool {
+        if self.byte_len == 0 {
+            return false;
+        }
+        if self.is_utf16() {
+            if self.byte_len < 2 {
+                return false;
+            }
+            let tail = self.read_range(self.byte_len - 2..self.byte_len);
+            if self.encoding_name == "UTF-16BE" {
+                tail == [0x00, 0x0A]
+            } else {
+                tail == [0x0A, 0x00]
+            }
+        } else {
+            self.read_range(self.byte_len - 1..self.byte_len) == *b"\n"
+        }
+    }
+
+    /// Incrementally extend checkpoints/line count over the appended
+    /// region `[old_len, byte_len)`; mirrors `rebuild_line_index`
+    /// semantics (trailing newline creates no extra line).
+    fn index_appended(&mut self, old_len: usize, old_count: usize, old_ends_newline: bool) {
+        let mut count = old_count;
+        if old_ends_newline {
+            // A new line begins exactly at old_len.
+            if count > 0 && count.is_multiple_of(CHECKPOINT_EVERY) {
+                self.checkpoints.push(Checkpoint {
+                    line: count,
+                    start: old_len,
+                });
+            }
+            count += 1;
+        }
+        let bytes: &[u8] = match &self.mmap {
+            Some(m) => &m[old_len..self.byte_len],
+            None => &[],
+        };
+        let note_newline = |next: usize, count: &mut usize, checkpoints: &mut Vec<Checkpoint>| {
+            if next < self.byte_len {
+                if count.is_multiple_of(CHECKPOINT_EVERY) {
+                    checkpoints.push(Checkpoint {
+                        line: *count,
+                        start: next,
+                    });
+                }
+                *count += 1;
+            }
+        };
+        if self.is_utf16() {
+            let be = self.encoding_name == "UTF-16BE";
+            let mut i = 0;
+            while i + 2 <= bytes.len() {
+                let unit = &bytes[i..i + 2];
+                let is_newline = if be {
+                    unit == [0x00, 0x0A]
+                } else {
+                    unit == [0x0A, 0x00]
+                };
+                if is_newline {
+                    let next = old_len + i + 2;
+                    note_newline(next, &mut count, &mut self.checkpoints);
+                }
+                i += 2;
+            }
+        } else {
+            for rel in memchr::memchr_iter(b'\n', bytes) {
+                let next = old_len + rel + 1;
+                note_newline(next, &mut count, &mut self.checkpoints);
+            }
+        }
+        self.line_count_total = count;
+    }
+
     /// Stream the current content to `path` in the original encoding. The
     /// original file is not modified and the document stays associated with
     /// it (so `is_dirty` is unaffected); writing to the original path itself
@@ -656,6 +972,7 @@ impl Document {
                     }]
                 };
                 self.add_buffer.clear();
+                self.tail_fingerprint = self.current_tail_fingerprint();
                 Ok(())
             }
             Err(e) => {

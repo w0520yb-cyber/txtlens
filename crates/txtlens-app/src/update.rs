@@ -94,7 +94,7 @@ pub fn is_newer(manifest_version: &str, current_version: &str) -> bool {
 /// 极简 JSON 字符串字段提取：找 `"key"` 后跟 `:` 再跟字符串值，正确解码转义
 /// （\" \\ \/ \n \r \t \b \f \uXXXX 含代理对）。清单与状态文件都是我们自己
 /// 定义的扁平结构，不值得为它引入 serde；解析失败返回 None。
-fn json_string_field(json: &str, key: &str) -> Option<String> {
+pub(crate) fn json_string_field(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let mut search_from = 0;
     loop {
@@ -159,7 +159,7 @@ fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
 }
 
 /// JSON 字符串转义（写状态文件用）。
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {
@@ -176,7 +176,7 @@ fn json_escape(s: &str) -> String {
 }
 
 /// 极简 JSON 数字字段提取。
-fn json_u64_field(json: &str, key: &str) -> Option<u64> {
+pub(crate) fn json_u64_field(json: &str, key: &str) -> Option<u64> {
     let needle = format!("\"{key}\"");
     let at = json.find(&needle)? + needle.len();
     let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
@@ -185,7 +185,7 @@ fn json_u64_field(json: &str, key: &str) -> Option<u64> {
 }
 
 /// 极简 JSON 布尔字段提取。
-fn json_bool_field(json: &str, key: &str) -> Option<bool> {
+pub(crate) fn json_bool_field(json: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{key}\"");
     let at = json.find(&needle)? + needle.len();
     let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
@@ -280,7 +280,7 @@ pub fn state_file_path() -> Option<PathBuf> {
 }
 
 /// 平台配置目录（手写薄适配，只在 app 层）。
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("APPDATA").map(PathBuf::from)

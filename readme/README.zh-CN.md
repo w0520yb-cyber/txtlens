@@ -30,7 +30,7 @@
 
 | 平台 | 下载地址 |
 |---|---|
-| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.2.4.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.4.exe)** |
+| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.3.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.3.0.exe)** |
 | 全部平台 / 其他版本 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows 安装包暂未代码签名，首次运行 SmartScreen 可能拦截，点
@@ -114,6 +114,8 @@ python3 scripts/bench.py samples/big.log
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签 |
 | `Ctrl+1..9` | 跳转到标签 |
 | `Ctrl+F` | 查找（Enter 下一处、Shift+Enter 上一处、Esc 关闭） |
+| `Ctrl+H` | 查找替换 |
+| `Ctrl+Shift+T` | 日志尾随开关 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 全选 / 复制 / 剪切 / 粘贴 |
 | `Ctrl+Shift+V` | 切换 Markdown 预览 |

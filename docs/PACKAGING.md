@@ -143,7 +143,7 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
 ```powershell
 makensis packaging\windows\txtlens.nsi
 # 覆盖版本/源 exe：
-makensis /DAPP_VERSION=0.2.4 /DSOURCE_EXE=C:\path\txtlens-app.exe packaging\windows\txtlens.nsi
+makensis /DAPP_VERSION=0.3.0 /DSOURCE_EXE=C:\path\txtlens-app.exe packaging\windows\txtlens.nsi
 # 产物：packaging\windows\output\TxtLens-Setup-<版本>.exe
 ```
 

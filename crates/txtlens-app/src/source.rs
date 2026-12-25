@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use txtlens_core::Document;
+use txtlens_core::{Document, RefreshOutcome};
 
 /// 文本位置：(0 基行号, 字符列)。列按 Unicode 标量计数，与 core 契约一致。
 pub type Pos = (usize, usize);
@@ -122,6 +122,28 @@ pub trait TextSource: Send {
     }
     fn redo(&self) -> bool {
         false
+    }
+
+    /// 替换一处（单次 undo）。
+    fn replace_range(&self, _start: Pos, _end: Pos, _text: &str) -> io::Result<()> {
+        Err(read_only_error())
+    }
+    /// 后台全部替换：进度/取消/上限保护，结果经 channel 送回
+    /// Ok(替换数) / Err(原因，含超上限与取消)。
+    fn spawn_replace_all(
+        &self,
+        _needle: String,
+        _replacement: String,
+        _max: usize,
+        _cancel: Arc<AtomicBool>,
+        _progress: Arc<AtomicU8>,
+        sender: Sender<Result<usize, String>>,
+    ) {
+        let _ = sender.send(Err(read_only_error().to_string()));
+    }
+    /// 拾取外部文件变化（日志尾随）；无文件/dirty 时 Unchanged。
+    fn refresh_external(&self, _force_reload: bool) -> io::Result<RefreshOutcome> {
+        Ok(RefreshOutcome::Unchanged)
     }
 
     /// 取选区文本（行间以 `\n` 连接）；行数超上限返回 None。
@@ -308,6 +330,40 @@ impl TextSource for CoreSource {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
+    }
+
+    fn replace_range(&self, start: Pos, end: Pos, text: &str) -> io::Result<()> {
+        let mut doc = self.write();
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "替换范围越界");
+        let from = doc.byte_offset(start.0, start.1).ok_or_else(invalid)?;
+        let to = doc.byte_offset(end.0, end.1).ok_or_else(invalid)?;
+        doc.replace_range(from..to, text)
+    }
+
+    fn spawn_replace_all(
+        &self,
+        needle: String,
+        replacement: String,
+        max: usize,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<AtomicU8>,
+        sender: Sender<Result<usize, String>>,
+    ) {
+        let doc = Arc::clone(&self.doc);
+        std::thread::spawn(move || {
+            let mut guard = doc.write().unwrap_or_else(|e| e.into_inner());
+            let result = guard
+                .replace_all(&needle, &replacement, max, &cancel, &|p| {
+                    progress.store(p, Ordering::Relaxed);
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|n| n.ok_or_else(|| "已取消全部替换".to_owned()));
+            let _ = sender.send(result);
+        });
+    }
+
+    fn refresh_external(&self, force_reload: bool) -> io::Result<RefreshOutcome> {
+        self.write().refresh_from_disk(force_reload)
     }
 
     fn undo(&self) -> bool {
@@ -523,6 +579,63 @@ impl TextSource for MemorySource {
         st.path = Some(path.to_path_buf());
         st.saved_text = text;
         Ok(())
+    }
+
+    fn replace_range(&self, start: Pos, end: Pos, text: &str) -> io::Result<()> {
+        // delete+insert 合并为一次快照：直接拼行模型。
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if start.0 >= st.lines.len() || end.0 >= st.lines.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "替换范围越界"));
+        }
+        let snapshot = st.lines.clone();
+        st.undo_stack.push(snapshot);
+        st.redo_stack.clear();
+        st.version += 1;
+        let head: String = st.lines[start.0].chars().take(start.1).collect();
+        let tail: String = st.lines[end.0].chars().skip(end.1).collect();
+        let merged = format!("{head}{text}{tail}");
+        let new_lines: Vec<String> = merged.split('\n').map(|s| s.to_owned()).collect();
+        st.lines.splice(start.0..=end.0, new_lines);
+        Ok(())
+    }
+
+    fn spawn_replace_all(
+        &self,
+        needle: String,
+        replacement: String,
+        max: usize,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<AtomicU8>,
+        sender: Sender<Result<usize, String>>,
+    ) {
+        // 内存小文档同步完成即可（仍走 channel 统一 UI 流程）。
+        let result = (|| -> Result<usize, String> {
+            if needle.is_empty() {
+                return Ok(0);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消全部替换".to_owned());
+            }
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let count: usize = st.lines.iter().map(|l| l.matches(&needle).count()).sum();
+            if count > max {
+                return Err("命中数超过全部替换上限，已取消（文档未修改）".to_owned());
+            }
+            if count == 0 {
+                progress.store(100, Ordering::Relaxed);
+                return Ok(0);
+            }
+            let snapshot = st.lines.clone();
+            st.undo_stack.push(snapshot);
+            st.redo_stack.clear();
+            st.version += 1;
+            for line in st.lines.iter_mut() {
+                *line = line.replace(&needle, &replacement);
+            }
+            progress.store(100, Ordering::Relaxed);
+            Ok(count)
+        })();
+        let _ = sender.send(result);
     }
 
     fn undo(&self) -> bool {
