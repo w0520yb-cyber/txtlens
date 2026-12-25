@@ -1,0 +1,24 @@
+[package]
+name = "txtlens-app"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+txtlens-core = { path = "../txtlens-core" }
+eframe = "0.29"
+rfd = "0.15"
+# 检查更新拉取 latest.json：ureq + 系统原生 TLS（Windows Schannel /
+# macOS Security.framework / Linux OpenSSL）。不用 rustls+ring：ring 的 C 代码
+# 在 Linux 上交叉检查 Windows-MSVC/macOS 目标会因缺 lib.exe/Apple clang 失败，
+# 且原生 TLS 体积更小。关闭默认 gzip；JSON 手写解析，不引入 serde。
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+# ureq 的 native-tls feature 不自动成为默认 TLS 后端，必须手动
+# AgentBuilder.tls_connector(...) 配置（0.1.1 真机 UnknownScheme 故障），
+# 故直接依赖 native-tls 构造 connector；与 ureq feature 同一版本线。
+native-tls = "0.2"
+
+# exe 内嵌图标/版本信息（build.rs 仅在 target 为 Windows 时调用；
+# 依赖本身跨平台可编译，macOS/Linux 构建零影响）。
+[build-dependencies]
+winresource = "0.1"

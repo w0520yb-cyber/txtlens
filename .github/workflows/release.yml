@@ -1,0 +1,145 @@
+name: Release
+
+# 手动触发或推送 v* 标签时构建三平台发布包。
+# 注意：本 workflow 只构建并上传 Actions artifact，不创建 GitHub Release、
+# 不签名、不公证。签名/公证与正式发布需发起人账号处理，见 docs/PACKAGING.md。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            archive_ext: zip
+          - os: macos-latest
+            label: macos-arm64
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            label: linux-x64
+            archive_ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
+
+      # 与 ci.yml 相同的 Linux 系统依赖（eframe/egui 0.29 + winit/glow）
+      - name: Install Linux system dependencies (egui/eframe)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libssl-dev
+
+      - name: Determine version string
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "version=manual-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build release binary
+        run: cargo build --release -p txtlens-app
+
+      # ---- Windows：便携 zip，内含 TxtLens.exe ----
+      # TODO(发布前/发起人)：Windows 代码签名（需证书与账号），在此步后对 exe 签名再打包。
+      - name: Package (Windows zip)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/TxtLens
+          cp target/release/txtlens-app.exe dist/TxtLens/TxtLens.exe
+          cd dist && 7z a "txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.zip" TxtLens
+
+      # ---- Windows：Inno Setup 安装包（per-user，免管理员）----
+      # 与便携 zip 并存。未签名，SmartScreen 会提示，见 docs/PACKAGING.md。
+      - name: Package (Windows installer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after choco install innosetup" }
+          $ver = "${{ steps.version.outputs.version }}" -replace '^v', ''
+          & $iscc.Source "/DAppVersion=$ver" packaging\windows\txtlens.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item packaging\windows\output\TxtLens-Setup-*.exe dist\
+
+      # ---- macOS：未签名 .app 结构，打 tar.gz ----
+      # TODO(发布前/发起人)：codesign 签名 + notarytool 公证 + stapler 装订，
+      # 需 Apple Developer 账号与证书；未公证的 .app 在他人机器上会被 Gatekeeper 拦截。
+      # 后续可再做 .dmg。步骤说明见 docs/PACKAGING.md。
+      - name: Package (macOS .app tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP="dist/TxtLens.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp target/release/txtlens-app "${APP}/Contents/MacOS/TxtLens"
+          cat > "${APP}/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>TxtLens</string>
+            <key>CFBundleDisplayName</key><string>TxtLens</string>
+            <key>CFBundleExecutable</key><string>TxtLens</string>
+            <key>CFBundleIdentifier</key><string>com.example.txtlens</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          tar -czf "dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.tar.gz" -C dist TxtLens.app
+
+      # ---- Linux：tar.gz，内含 TxtLens 二进制 ----
+      - name: Package (Linux tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/TxtLens
+          cp target/release/txtlens-app dist/TxtLens/TxtLens
+          tar -czf "dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.tar.gz" -C dist TxtLens
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}
+          path: |
+            dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.${{ matrix.archive_ext }}
+            dist/TxtLens-Setup-*.exe
+          if-no-files-found: error

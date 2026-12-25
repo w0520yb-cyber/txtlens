@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/txtlens-core", "crates/txtlens-app"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"

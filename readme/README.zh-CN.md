@@ -1,0 +1,168 @@
+<p align="center">
+  <img src="../packaging/windows/txtlens-icon-1024.png" width="128" alt="TxtLens 图标">
+</p>
+
+<h1 align="center">TxtLens</h1>
+
+<p align="center"><b>像记事本一样简单，但大文件秒开、能搜、能改。</b></p>
+
+<p align="center">
+  <a href="../README.md">English</a> |
+  <b>简体中文</b> |
+  <a href="./README.zh-TW.md">繁體中文</a> |
+  <a href="./README.ja.md">日本語</a> |
+  <a href="./README.ko.md">한국어</a> |
+  <a href="./README.es.md">Español</a> |
+  <a href="./README.fr.md">Français</a> |
+  <a href="./README.de.md">Deutsch</a> |
+  <a href="./README.pt.md">Português</a> |
+  <a href="./README.ru.md">Русский</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/w0520yb-cyber/txtlens/actions/workflows/ci.yml"><img src="https://github.com/w0520yb-cyber/txtlens/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg" alt="平台：Windows | macOS | Linux">
+  <img src="https://img.shields.io/badge/Rust-stable-orange.svg" alt="Rust stable">
+</p>
+
+## 下载
+
+| 平台 | 下载地址 |
+|---|---|
+| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.2.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.2.0.exe)** |
+| 全部平台 / 其他版本 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
+
+> Windows 安装包暂未代码签名，首次运行 SmartScreen 可能拦截，点
+> **更多信息 → 仍要运行**即可。macOS 版暂未公证，首次打开请右键选
+> **打开**。
+
+## 为什么做 TxtLens？
+
+Windows 记事本打开几百 MB 的日志会直接卡死。分段查看器能打开，却把文件
+切成一段一段，看着眼花，也没法当成一篇完整文档来改。功能齐全的编辑器
+则把整个文件读进内存，慢得爬不动。
+
+TxtLens 把分段藏在内部：文件用 mmap 映射而不是全量加载，只渲染屏幕上
+看得见的行，编辑走 piece table。无论文件是 2 KB 还是 2 GB，打开的都是
+一篇连续、可编辑的文档。
+
+## 功能
+
+- **大文件秒开**——mmap + 稀疏行索引（每 1024 行一个检查点），没有
+  「打开模式」弹窗，也不锁只读。
+- **虚拟滚动**——只排版和绘制可见行，百万行日志滚动依然顺滑。
+- **真正可编辑**——piece table 编辑、撤销/重做、选区与剪贴板、中文
+  IME 组字、原子保存（临时文件 + 重命名，Windows 下先解除映射）。
+- **编码不乱**——自动识别 UTF-8、UTF-16LE/BE、GB18030（含 GBK），
+  按原编码保存不转码，专治中文文本文件乱码。
+- **查找快**——`Ctrl+F` 弹窗、后台字节级搜索（带进度、可取消）、
+  命中高亮与 k/N 跳转。
+- **多标签页**——打开文件新开标签不替换当前文件；同文件去重、未保存
+  圆点、关闭确认，`Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`，可新建空标签
+  另存为。
+- **Markdown 预览**——`.md` 文件自动进入渲染预览（`Ctrl+Shift+V`
+  切回编辑）：标题、列表、引用、代码块、表格、链接；超大文件自动
+  停留在编辑模式。
+- **苹果风格界面**——弱分隔线、胶囊标签、卡片弹窗、深色跟随系统、
+  空状态页有「打开 / 新建」入口。没有示例数据，没有杂物。
+- **Windows 集成**——注册到 22 种文本扩展名的右键「打开方式」，不抢
+  默认程序；应用内检查更新，显示版本号与更新内容并下载安装包（绝不
+  静默安装）。
+- **跨平台**——一份 Rust 代码，Windows、macOS、Linux 通吃。
+
+刻意的非目标：语法高亮、插件、项目树、设置中心、云同步。简单本身就是
+目的。
+
+## 性能
+
+用仓库自带基准脚本实测（release 构建、热缓存、Linux 虚拟机，
+2026-12-24；方法与完整表格见 [docs/BENCHMARKS.md](../docs/BENCHMARKS.md)）：
+
+| 样本 | 操作 | 中位数 |
+|---|---|---:|
+| 200 MiB UTF-8 日志，1,969,942 行 | 打开 + 建行索引（`info`） | **89.7 ms** |
+| 200 MiB UTF-8 日志 | 全文搜索 `ERROR` | **77.3 ms** |
+
+自己复现：
+
+```bash
+python3 scripts/gen_big_log.py --size-mb 200 --out samples/big.log
+python3 scripts/bench.py samples/big.log
+```
+
+`gen_big_log.py` 流式生成可复现的日志样本（UTF-8/GBK、ERROR 行、中文行、
+超长行），`bench.py` 计时 CLI 的 `info` 与 `search`。
+
+## 截图
+
+<!-- TODO: 补真实截图（大日志主窗口、Markdown 预览、深色模式） -->
+
+<p align="center">
+  <img src="../packaging/windows/txtlens-icon-1024.png" width="96" alt="TxtLens">
+</p>
+
+## 快捷键
+
+| 快捷键 | 作用 |
+|---|---|
+| `Ctrl+O` | 打开文件 |
+| `Ctrl+N` | 新建标签 |
+| `Ctrl+S` | 保存 |
+| `Ctrl+W` | 关闭标签 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签 |
+| `Ctrl+1..9` | 跳转到标签 |
+| `Ctrl+F` | 查找（Enter 下一处、Shift+Enter 上一处、Esc 关闭） |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
+| `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 全选 / 复制 / 剪切 / 粘贴 |
+| `Ctrl+Shift+V` | 切换 Markdown 预览 |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 重置字号 |
+
+macOS 上把 `Ctrl` 换成 `Cmd`。
+
+## 从源码构建
+
+需要 Rust stable：
+
+```bash
+cargo build --release -p txtlens-app
+cargo test --workspace
+```
+
+Linux 构建需要 eframe/winit 的系统库与 OpenSSL（更新检查用系统原生
+TLS），见 [docs/PACKAGING.md](../docs/PACKAGING.md)。Windows 安装包用
+Inno Setup 6 编译 `packaging/windows/txtlens.iss`。
+
+## 架构
+
+```
+crates/
+  txtlens-core/   # mmap 文档、编码探测、稀疏行索引、
+                  # piece table 编辑、字节级搜索——零平台代码
+  txtlens-app/    # egui/eframe 界面：虚拟滚动、标签页、查找弹窗、
+                  # Markdown 预览、检查更新
+```
+
+核心 crate 绝不把大文件全量读成 `String`/`Vec`，位置一律是原编码下的
+字节偏移。平台差异（字体、对话框、打包、文件关联、Ctrl/Cmd 映射）都在
+薄薄的应用层里。
+
+## 路线图
+
+- [ ] 渲染迁移 GPUI（原生 DirectWrite/CoreText 文本），字体更锐利
+      ——原型已验证
+- [ ] 空状态页最近文件
+- [ ] 设置持久化（主题、字号、行号）
+- [ ] 百万字符单行的分段渲染
+- [ ] Windows 安装包签名 / macOS 公证
+
+## 参与贡献
+
+欢迎提 Issue 和 PR。请守住范围——TxtLens 是记事本，不是 IDE——提交前跑
+`cargo test --workspace`、`cargo clippy --workspace -- -D warnings`、
+`cargo fmt --all`。性能数字必须附机器、样本与缓存状态，见
+[docs/BENCHMARKS.md](../docs/BENCHMARKS.md)。
+
+## 许可证
+
+[MIT](../LICENSE) © TxtLens Contributors
