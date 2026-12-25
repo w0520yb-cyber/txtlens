@@ -6245,8 +6245,11 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "native-tls",
  "rfd",
  "txtlens-core",
+ "ureq",
+ "winresource",
 ]
 
 [[package]]

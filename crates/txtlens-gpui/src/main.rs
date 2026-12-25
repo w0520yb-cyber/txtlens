@@ -1,4 +1,4 @@
-//! TxtLens GPUI shell — migration phase 1 (parallel to the egui app).
+//! TxtLens GPUI app — migration phase 2 (feature parity with egui app).
 //!
 //! Self-drawn virtual scrolling with an f64 scroll offset (avoids the
 //! uniform_list f32 precision issue past ~16.7M px), real files via
@@ -12,29 +12,245 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    actions, canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, Context,
-    CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextRun,
-    TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
+    actions, canvas, div, fill, img, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem,
+    Context, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Image, ImageFormat,
+    KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TextRun,
+    TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
+
+#[allow(dead_code)]
+mod highlight;
+#[allow(dead_code)]
+mod keybind;
+#[allow(dead_code, clippy::enum_variant_names)]
+mod markdown;
+#[allow(dead_code)]
+mod prefs;
+#[allow(dead_code)]
+mod update;
+
 use gpui_platform::application;
+use keybind::Action as KbAction;
 use txtlens_core::{Document, SearchHit};
 
 actions!(
     txtlens,
     [
-        Backspace, Delete, Left, Right, Up, Down, PageUp, PageDown, LineHome, LineEnd, DocHome,
-        DocEnd, Enter, Save, Open, Find, FindNext, FindPrev, Escape, Undo, Redo, SelectAll, Quit
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        PageUp,
+        PageDown,
+        LineHome,
+        LineEnd,
+        DocHome,
+        DocEnd,
+        Enter,
+        Save,
+        Open,
+        Find,
+        FindNext,
+        FindPrev,
+        Escape,
+        Undo,
+        Redo,
+        SelectAll,
+        Quit,
+        Copy,
+        Cut,
+        Paste,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        Replace,
+        ToggleMarkdown,
+        ToggleTail,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectHome,
+        SelectEnd,
+        SelectPageUp,
+        SelectPageDown
     ]
 );
 
-const FONT_SIZE: f32 = 14.5;
-const LINE_HEIGHT: f32 = FONT_SIZE * 1.45;
+const DEFAULT_FONT_SIZE: f32 = 14.5;
+const MAX_FIND_HITS: usize = 100_000;
+/// Shaped/segment cache is per-frame visible rows only; find hits capped
+/// above; markdown blocks capped by source size guard. No unbounded caches.
 const TEXT_LEFT_PAD: f32 = 12.0;
-const MAX_DISPLAY_CHARS: usize = 2000;
 
 type Pos = (usize, usize); // (line, char_col), 0-based
+
+/// Editor top edge in window coordinates: menu bar (30) + tab bar (32).
+const EDITOR_TOP: f32 = 62.0;
+/// Scrollbar hit area width from the right edge (thumb is 8px at right:2).
+const SCROLLBAR_HIT_W: f32 = 14.0;
+
+/// Drag state machine: the mode is decided once at mouse-down and only
+/// ends at mouse-up, so scrollbar dragging and text selection can never
+/// be active at the same time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragMode {
+    None,
+    Scrollbar,
+    Select,
+}
+
+/// Pure transition: a press starts a mode only from None; release ends it.
+fn next_drag_mode(
+    cur: DragMode,
+    pressed_in_scrollbar: bool,
+    pressed_in_text: bool,
+    released: bool,
+) -> DragMode {
+    if released {
+        return DragMode::None;
+    }
+    match cur {
+        DragMode::None if pressed_in_scrollbar => DragMode::Scrollbar,
+        DragMode::None if pressed_in_text => DragMode::Select,
+        other => other,
+    }
+}
+
+/// Apple-style palette (docs/DESIGN.md), light + dark.
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    chrome: u32,
+    border: u32,
+    text: u32,
+    secondary: u32,
+    tertiary: u32,
+    accent: u32,
+    selection: u32,
+    current_line: u32,
+    input_bg: u32,
+    tab_active: u32,
+    card: u32,
+    hit: u32,
+    hit_current: u32,
+    code_bg: u32,
+}
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: 0x1E1E1E,
+            chrome: 0x2C2C2E,
+            border: 0x3A3A3C,
+            text: 0xE8E8ED,
+            secondary: 0x98989F,
+            tertiary: 0x636366,
+            accent: 0x0A84FF,
+            selection: 0x264F78,
+            current_line: 0x2A2A2C,
+            input_bg: 0x3A3A3C,
+            tab_active: 0x3A3A3C,
+            card: 0x2C2C2E,
+            hit: 0x5C4D00,
+            hit_current: 0xB58900,
+            code_bg: 0x2C2C2E,
+        }
+    } else {
+        Palette {
+            bg: 0xFFFFFF,
+            chrome: 0xF6F6F6,
+            border: 0xE5E5E5,
+            text: 0x2C2C2E,
+            secondary: 0x6E6E73,
+            tertiary: 0xAEAEB2,
+            accent: 0x007AFF,
+            selection: 0xB4D7FF,
+            current_line: 0xF5F5F7,
+            input_bg: 0xF0F0F2,
+            tab_active: 0xFFFFFF,
+            card: 0xFFFFFF,
+            hit: 0xFFF3B0,
+            hit_current: 0xFFD60A,
+            code_bg: 0xF5F5F7,
+        }
+    }
+}
+
+/// Inactive tab snapshot; the active tab lives in Editor fields (swap model).
+struct TabState {
+    doc: Option<Document>,
+    path: Option<PathBuf>,
+    untitled: Option<usize>,
+    scroll_y: f64,
+    scroll_x: f32,
+    anchor: Pos,
+    head: Pos,
+    goal_col: usize,
+    find_query: String,
+    find_hits: Vec<SearchHit>,
+    find_current: usize,
+    md_preview: bool,
+    tail: bool,
+    tail_paused: bool,
+    tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+}
+impl TabState {
+    fn empty() -> Self {
+        Self {
+            doc: None,
+            path: None,
+            untitled: None,
+            scroll_y: 0.0,
+            scroll_x: 0.0,
+            anchor: (0, 0),
+            head: (0, 0),
+            goal_col: 0,
+            find_query: String::new(),
+            find_hits: Vec::new(),
+            find_current: 0,
+            md_preview: false,
+            tail: false,
+            tail_paused: false,
+            tail_stamp: None,
+        }
+    }
+    fn label(&self) -> String {
+        if let Some(p) = &self.path {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未命名".into())
+        } else if let Some(n) = self.untitled {
+            if n <= 1 {
+                "未命名".into()
+            } else {
+                format!("未命名 {n}")
+            }
+        } else {
+            "未打开文件".into()
+        }
+    }
+    fn dirty(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.is_dirty())
+    }
+}
+
+enum UpdateUi {
+    Idle,
+    Checking,
+    Available(update::Manifest),
+    Latest,
+    Downloading { downloaded: u64, total: Option<u64> },
+    Downloaded(PathBuf),
+    Failed(String),
+}
 
 struct Editor {
     focus_handle: FocusHandle,
@@ -49,8 +265,9 @@ struct Editor {
     anchor: Pos,
     head: Pos,
     goal_col: usize,
-    selecting: bool,
-    scrollbar_drag: Option<f32>,
+    drag_mode: DragMode,
+    /// Offset from thumb top to the grab point while scrollbar-dragging.
+    scrollbar_grab: f32,
     /// IME composition text, not yet committed to the document.
     marked: Option<String>,
     caret_visible: bool,
@@ -61,6 +278,33 @@ struct Editor {
     find_current: usize,
     caret_bounds: Rc<Cell<Bounds<Pixels>>>,
     dialog_open: bool,
+    // Phase 2 state.
+    tabs: Vec<TabState>,
+    active: usize,
+    untitled: Option<usize>,
+    untitled_counter: usize,
+    settings: prefs::Settings,
+    dark: bool,
+    recent: Vec<prefs::RecentEntry>,
+    menu_open: Option<usize>,
+    confirm_close: Option<usize>,
+    replace_open: bool,
+    replace_query: String,
+    find_focus_replace: bool,
+    md_preview: bool,
+    md_blocks: Vec<markdown::Block>,
+    md_scroll: f64,
+    tail: bool,
+    tail_paused: bool,
+    tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    scroll_x: f32,
+    update_ui: UpdateUi,
+    update_open: bool,
+    about_open: bool,
+    keybind_open: bool,
+    keybind_search: String,
+    recording: Option<KbAction>,
+    keybind_msg: String,
 }
 
 /// Append a line to the crash/diagnostic log in the temp directory.
@@ -99,6 +343,265 @@ impl Editor {
         self.doc.as_ref().map_or(0, |d| d.line_count())
     }
 
+    fn font_size(&self) -> f32 {
+        self.settings.font_size.clamp(12.0, 24.0)
+    }
+    fn line_height(&self) -> f32 {
+        self.font_size() * 1.45
+    }
+    fn pal(&self) -> Palette {
+        palette(self.dark)
+    }
+    fn persist_settings(&self) {
+        prefs::save_settings(&self.settings);
+    }
+    fn is_markdown_path(path: &std::path::Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+    }
+    fn record_recent(&mut self, path: PathBuf) {
+        prefs::push_recent(&mut self.recent, path, update::now_unix());
+        prefs::save_recent(&self.recent);
+    }
+    /// Move active-tab fields into a snapshot (leaves Editor empty).
+    fn take_active(&mut self) -> TabState {
+        TabState {
+            doc: self.doc.take(),
+            path: self.path.take(),
+            untitled: self.untitled.take(),
+            scroll_y: self.scroll_y,
+            scroll_x: self.scroll_x,
+            anchor: self.anchor,
+            head: self.head,
+            goal_col: self.goal_col,
+            find_query: std::mem::take(&mut self.find_query),
+            find_hits: std::mem::take(&mut self.find_hits),
+            find_current: self.find_current,
+            md_preview: self.md_preview,
+            tail: self.tail,
+            tail_paused: self.tail_paused,
+            tail_stamp: self.tail_stamp.take(),
+        }
+    }
+    fn load_tab(&mut self, t: TabState) {
+        self.doc = t.doc;
+        self.path = t.path;
+        self.untitled = t.untitled;
+        self.scroll_y = t.scroll_y;
+        self.scroll_x = t.scroll_x;
+        self.anchor = t.anchor;
+        self.head = t.head;
+        self.goal_col = t.goal_col;
+        self.find_query = t.find_query;
+        self.find_hits = t.find_hits;
+        self.find_current = t.find_current;
+        self.md_preview = t.md_preview;
+        self.tail = t.tail;
+        self.tail_paused = t.tail_paused;
+        self.tail_stamp = t.tail_stamp;
+        self.marked = None;
+        if self.md_preview {
+            self.rebuild_md();
+        }
+    }
+    fn switch_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx == self.active || idx >= self.tabs.len() {
+            return;
+        }
+        let cur = self.take_active();
+        let next = std::mem::replace(&mut self.tabs[idx], cur);
+        self.active = idx;
+        self.load_tab(next);
+        cx.notify();
+    }
+    fn active_label(&self) -> String {
+        if let Some(p) = &self.path {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未命名".into())
+        } else if let Some(n) = self.untitled {
+            if n <= 1 {
+                "未命名".into()
+            } else {
+                format!("未命名 {n}")
+            }
+        } else {
+            "未打开文件".into()
+        }
+    }
+    fn tab_label(&self, idx: usize) -> (String, bool) {
+        if idx == self.active {
+            (
+                self.active_label(),
+                self.doc.as_ref().is_some_and(|d| d.is_dirty()),
+            )
+        } else {
+            (self.tabs[idx].label(), self.tabs[idx].dirty())
+        }
+    }
+    /// Open path in a new tab (dedup by canonical path; empty tab reused).
+    fn open_in_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if self
+            .path
+            .as_ref()
+            .is_some_and(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon)
+        {
+            self.status_msg = String::new();
+            cx.notify();
+            return;
+        }
+        for i in 0..self.tabs.len() {
+            if i != self.active
+                && self.tabs[i].path.as_ref().is_some_and(|p| {
+                    std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon
+                })
+            {
+                self.switch_tab(i, cx);
+                return;
+            }
+        }
+        match Document::open(&path) {
+            Ok(doc) => {
+                let md = Self::is_markdown_path(&path);
+                self.record_recent(path.clone());
+                if self.doc.is_none() && self.untitled.is_none() {
+                    // Reuse the empty-state tab.
+                    self.doc = Some(doc);
+                    self.path = Some(path);
+                    self.scroll_y = 0.0;
+                    self.scroll_x = 0.0;
+                    self.anchor = (0, 0);
+                    self.head = (0, 0);
+                    self.find_hits.clear();
+                    self.md_preview = md;
+                    if md {
+                        self.rebuild_md();
+                    }
+                } else {
+                    let cur = self.take_active();
+                    self.tabs[self.active] = cur;
+                    let mut t = TabState::empty();
+                    t.doc = Some(doc);
+                    t.path = Some(path);
+                    t.md_preview = md;
+                    self.tabs.push(t);
+                    self.active = self.tabs.len() - 1;
+                    let t = std::mem::replace(&mut self.tabs[self.active], TabState::empty());
+                    self.load_tab(t);
+                }
+                self.status_msg = String::new();
+            }
+            Err(e) => self.status_msg = format!("打开失败：{e}"),
+        }
+        cx.notify();
+    }
+    fn new_tab(&mut self, cx: &mut Context<Self>) {
+        self.untitled_counter += 1;
+        let n = self.untitled_counter;
+        // Backing temp file so core Document (mmap/piece table) is reused;
+        // Save routes to save-as dialog while path is None.
+        let tmp =
+            std::env::temp_dir().join(format!("txtlens-untitled-{}-{n}.txt", std::process::id()));
+        let _ = std::fs::write(&tmp, b"");
+        let doc = Document::open(&tmp).ok();
+        if self.doc.is_none() && self.untitled.is_none() {
+            self.doc = doc;
+            self.untitled = Some(n);
+            self.anchor = (0, 0);
+            self.head = (0, 0);
+            self.scroll_y = 0.0;
+        } else {
+            let cur = self.take_active();
+            self.tabs[self.active] = cur;
+            let mut t = TabState::empty();
+            t.doc = doc;
+            t.untitled = Some(n);
+            self.tabs.push(t);
+            self.active = self.tabs.len() - 1;
+            let t = std::mem::replace(&mut self.tabs[self.active], TabState::empty());
+            self.load_tab(t);
+        }
+        self.md_preview = false;
+        cx.notify();
+    }
+    fn request_close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let dirty = if idx == self.active {
+            self.doc.as_ref().is_some_and(|d| d.is_dirty())
+        } else {
+            self.tabs[idx].dirty()
+        };
+        if dirty {
+            if idx != self.active {
+                self.switch_tab(idx, cx);
+            }
+            self.confirm_close = Some(self.active);
+            cx.notify();
+        } else {
+            self.close_tab_now(idx, cx);
+        }
+    }
+    fn close_tab_now(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.confirm_close = None;
+        if self.tabs.len() <= 1 {
+            // Last tab: back to empty state.
+            self.doc = None;
+            self.path = None;
+            self.untitled = None;
+            self.scroll_y = 0.0;
+            self.anchor = (0, 0);
+            self.head = (0, 0);
+            self.find_hits.clear();
+            self.md_preview = false;
+            self.tail = false;
+            self.tabs[0] = TabState::empty();
+            self.active = 0;
+        } else if idx == self.active {
+            self.tabs.remove(idx);
+            let next = idx.min(self.tabs.len() - 1);
+            self.active = next;
+            let t = std::mem::replace(&mut self.tabs[next], TabState::empty());
+            // Discard current fields (already confirmed).
+            let _ = self.take_active();
+            self.load_tab(t);
+        } else {
+            self.tabs.remove(idx);
+            if idx < self.active {
+                self.active -= 1;
+            }
+        }
+        cx.notify();
+    }
+    fn rebuild_md(&mut self) {
+        // Guard: preview only for <=5MB / <=200k lines (egui parity).
+        let ok = self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.byte_len() <= 5_000_000 && d.line_count() <= 200_000);
+        if !ok {
+            self.md_preview = false;
+            self.status_msg = "文件过大，Markdown 预览已关闭".into();
+            self.md_blocks.clear();
+            return;
+        }
+        let mut src = String::new();
+        if let Some(doc) = &self.doc {
+            for i in 0..doc.line_count() {
+                if let Some(l) = doc.line_text(i) {
+                    src.push_str(&l);
+                }
+                src.push('\n');
+            }
+        }
+        self.md_blocks = markdown::parse(&src);
+    }
+    fn file_stamp(&self) -> Option<(u64, Option<std::time::SystemTime>)> {
+        let p = self.path.as_ref()?;
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.len(), m.modified().ok()))
+    }
+
     fn line_text(&self, line: usize) -> String {
         self.doc
             .as_ref()
@@ -116,7 +619,7 @@ impl Editor {
     }
 
     fn max_scroll(&self) -> f64 {
-        let content = self.line_count() as f64 * LINE_HEIGHT as f64;
+        let content = self.line_count() as f64 * self.line_height() as f64;
         (content - self.viewport_h as f64).max(0.0)
     }
 
@@ -125,8 +628,16 @@ impl Editor {
     }
 
     fn ensure_visible(&mut self, line: usize) {
-        let top = line as f64 * LINE_HEIGHT as f64;
-        let bottom = top + LINE_HEIGHT as f64;
+        // Horizontal follow for long lines.
+        let caret_x = self.head.1 as f32 * self.char_w;
+        let view_w = (self.viewport_w - self.gutter_width() - 40.0).max(100.0);
+        if caret_x < self.scroll_x {
+            self.scroll_x = caret_x;
+        } else if caret_x > self.scroll_x + view_w {
+            self.scroll_x = caret_x - view_w;
+        }
+        let top = line as f64 * self.line_height() as f64;
+        let bottom = top + self.line_height() as f64;
         if top < self.scroll_y {
             self.scroll_y = top;
         } else if bottom > self.scroll_y + self.viewport_h as f64 {
@@ -206,27 +717,23 @@ impl Editor {
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match Document::open(&path) {
-            Ok(doc) => {
-                self.status_msg = String::new();
-                self.doc = Some(doc);
-                self.path = Some(path);
-                self.scroll_y = 0.0;
-                self.anchor = (0, 0);
-                self.head = (0, 0);
-                self.find_hits.clear();
-            }
-            Err(e) => self.status_msg = format!("打开失败：{e}"),
-        }
-        cx.notify();
+        self.open_in_tab(path, cx);
     }
 
     // ---- actions ----
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.find_open {
-            self.find_query.pop();
-            self.run_find(cx);
+            if self.find_focus_replace {
+                self.replace_query.pop();
+                cx.notify();
+            } else {
+                self.find_query.pop();
+                self.run_find(cx);
+            }
+            return;
+        }
+        if self.md_preview {
             return;
         }
         if self.delete_selection() {
@@ -308,7 +815,7 @@ impl Editor {
     }
 
     fn page_lines(&self) -> usize {
-        ((self.viewport_h / LINE_HEIGHT) as usize).max(1)
+        ((self.viewport_h / self.line_height()) as usize).max(1)
     }
 
     fn page_up(&mut self, _: &PageUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -349,6 +856,10 @@ impl Editor {
     }
 
     fn save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.path.is_none() && self.doc.is_some() {
+            self.save_as_dialog(cx);
+            return;
+        }
         if let Some(doc) = &mut self.doc {
             match doc.save() {
                 Ok(()) => self.status_msg = "已保存".into(),
@@ -446,7 +957,13 @@ impl Editor {
     }
 
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_open {
+        if self.menu_open.is_some() {
+            self.menu_open = None;
+            cx.notify();
+        } else if self.md_preview {
+            self.md_preview = false;
+            cx.notify();
+        } else if self.find_open {
             self.find_open = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -455,7 +972,7 @@ impl Editor {
 
     fn run_find(&mut self, cx: &mut Context<Self>) {
         self.find_hits = match &self.doc {
-            Some(doc) if !self.find_query.is_empty() => doc.search(&self.find_query, 100_000),
+            Some(doc) if !self.find_query.is_empty() => doc.search(&self.find_query, MAX_FIND_HITS),
             _ => Vec::new(),
         };
         self.find_current = 0;
@@ -493,14 +1010,456 @@ impl Editor {
         self.find_step(-1, window, cx);
     }
 
+    fn save_as_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                rfd::FileDialog::new()
+                    .set_file_name("未命名.txt")
+                    .save_file()
+            })
+            .map_err(|_| "文件对话框内部错误".to_string());
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                    }
+                    Err(_) => break Err("文件对话框线程异常退出".to_string()),
+                }
+            };
+            let _ = this.update(cx, |this: &mut Editor, cx| {
+                this.dialog_open = false;
+                match result {
+                    Ok(Some(path)) => {
+                        let saved = this.doc.as_ref().map(|d| d.save_as(&path));
+                        match saved {
+                            Some(Ok(())) => {
+                                // Reopen so mmap/path point at the real file.
+                                match Document::open(&path) {
+                                    Ok(doc) => {
+                                        this.doc = Some(doc);
+                                    }
+                                    Err(e) => this.status_msg = format!("保存后重开失败：{e}"),
+                                }
+                                this.path = Some(path.clone());
+                                this.untitled = None;
+                                this.record_recent(path.clone());
+                                if Self::is_markdown_path(&path) {
+                                    this.md_preview = true;
+                                    this.rebuild_md();
+                                }
+                                this.status_msg = "已保存".into();
+                                if this.confirm_close.is_some() {
+                                    let idx = this.active;
+                                    this.close_tab_now(idx, cx);
+                                }
+                            }
+                            Some(Err(e)) => this.status_msg = format!("保存失败：{e}"),
+                            None => {}
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => this.status_msg = format!("保存失败：{e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn selected_text(&self) -> String {
+        let (start, end) = self.selection();
+        if start == end {
+            return String::new();
+        }
+        // Cap copy at 200k lines (egui parity); build line by line, no
+        // whole-file String for huge selections beyond the cap.
+        let mut out = String::new();
+        let last = end.0.min(start.0 + 200_000);
+        for line in start.0..=last {
+            let text = self.line_text(line);
+            let chars: Vec<char> = text.chars().collect();
+            let s = if line == start.0 {
+                start.1.min(chars.len())
+            } else {
+                0
+            };
+            let e = if line == end.0 {
+                end.1.min(chars.len())
+            } else {
+                chars.len()
+            };
+            out.extend(&chars[s..e.max(s)]);
+            if line < last {
+                out.push('\n');
+            }
+        }
+        out
+    }
+    fn copy(&mut self, _: &Copy, _w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.delete_selection();
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(text) = item.text() {
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                if self.find_open {
+                    if self.find_focus_replace {
+                        self.replace_query.push_str(&text);
+                    } else {
+                        self.find_query.push_str(&text);
+                        self.run_find(cx);
+                    }
+                    cx.notify();
+                } else if !self.md_preview {
+                    self.insert_text(&text, window, cx);
+                }
+            }
+        }
+    }
+    fn new_tab_action(&mut self, _: &NewTab, _w: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab(cx);
+    }
+    fn close_tab_action(&mut self, _: &CloseTab, _w: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.active;
+        self.request_close_tab(idx, cx);
+    }
+    fn next_tab(&mut self, _: &NextTab, _w: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            let n = (self.active + 1) % self.tabs.len();
+            self.switch_tab(n, cx);
+        }
+    }
+    fn prev_tab(&mut self, _: &PrevTab, _w: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            let n = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            self.switch_tab(n, cx);
+        }
+    }
+    fn replace_action(&mut self, _: &Replace, _w: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        self.replace_open = true;
+        self.find_focus_replace = false;
+        cx.notify();
+    }
+    fn toggle_markdown(&mut self, _: &ToggleMarkdown, _w: &mut Window, cx: &mut Context<Self>) {
+        let is_md = self
+            .path
+            .as_ref()
+            .is_some_and(|p| Self::is_markdown_path(p));
+        if !is_md && !self.md_preview {
+            self.status_msg = "仅 Markdown 文件可预览".into();
+            cx.notify();
+            return;
+        }
+        self.md_preview = !self.md_preview;
+        if self.md_preview {
+            self.rebuild_md();
+        }
+        cx.notify();
+    }
+    fn toggle_tail(&mut self, _: &ToggleTail, _w: &mut Window, cx: &mut Context<Self>) {
+        self.tail = !self.tail;
+        self.tail_paused = false;
+        self.tail_stamp = self.file_stamp();
+        if self.tail {
+            self.scroll_to_bottom();
+        }
+        self.status_msg = if self.tail {
+            "日志尾随已开启".into()
+        } else {
+            "日志尾随已关闭".into()
+        };
+        cx.notify();
+    }
+    fn scroll_to_bottom(&mut self) {
+        self.scroll_y = self.max_scroll();
+    }
+    fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.settings.font_size = (self.settings.font_size + delta).clamp(12.0, 24.0);
+        self.persist_settings();
+        cx.notify();
+    }
+    fn zoom_in(&mut self, _: &ZoomIn, _w: &mut Window, cx: &mut Context<Self>) {
+        self.zoom(1.0, cx);
+    }
+    fn zoom_out(&mut self, _: &ZoomOut, _w: &mut Window, cx: &mut Context<Self>) {
+        self.zoom(-1.0, cx);
+    }
+    fn zoom_reset(&mut self, _: &ZoomReset, _w: &mut Window, cx: &mut Context<Self>) {
+        self.settings.font_size = DEFAULT_FONT_SIZE;
+        self.persist_settings();
+        cx.notify();
+    }
+    // Shift+navigation extends selection.
+    fn select_left(&mut self, _: &SelectLeft, w: &mut Window, cx: &mut Context<Self>) {
+        let pos = if self.head.1 > 0 {
+            (self.head.0, self.head.1 - 1)
+        } else if self.head.0 > 0 {
+            (self.head.0 - 1, self.line_chars(self.head.0 - 1))
+        } else {
+            self.head
+        };
+        self.set_caret(pos, true, w, cx);
+    }
+    fn select_right(&mut self, _: &SelectRight, w: &mut Window, cx: &mut Context<Self>) {
+        let pos = if self.head.1 < self.line_chars(self.head.0) {
+            (self.head.0, self.head.1 + 1)
+        } else if self.head.0 + 1 < self.line_count() {
+            (self.head.0 + 1, 0)
+        } else {
+            self.head
+        };
+        self.set_caret(pos, true, w, cx);
+    }
+    fn select_up(&mut self, _: &SelectUp, w: &mut Window, cx: &mut Context<Self>) {
+        let line = self.head.0.saturating_sub(1);
+        let g = self.goal_col;
+        self.set_caret((line, g), true, w, cx);
+        self.goal_col = g;
+    }
+    fn select_down(&mut self, _: &SelectDown, w: &mut Window, cx: &mut Context<Self>) {
+        let line = (self.head.0 + 1).min(self.line_count().saturating_sub(1));
+        let g = self.goal_col;
+        self.set_caret((line, g), true, w, cx);
+        self.goal_col = g;
+    }
+    fn select_home(&mut self, _: &SelectHome, w: &mut Window, cx: &mut Context<Self>) {
+        self.set_caret((self.head.0, 0), true, w, cx);
+    }
+    fn select_end(&mut self, _: &SelectEnd, w: &mut Window, cx: &mut Context<Self>) {
+        let c = self.line_chars(self.head.0);
+        self.set_caret((self.head.0, c), true, w, cx);
+    }
+    fn select_page_up(&mut self, _: &SelectPageUp, w: &mut Window, cx: &mut Context<Self>) {
+        let line = self.head.0.saturating_sub(self.page_lines());
+        self.set_caret((line, self.goal_col), true, w, cx);
+    }
+    fn select_page_down(&mut self, _: &SelectPageDown, w: &mut Window, cx: &mut Context<Self>) {
+        let line = (self.head.0 + self.page_lines()).min(self.line_count().saturating_sub(1));
+        self.set_caret((line, self.goal_col), true, w, cx);
+    }
+    /// Replace current hit (or jump to next if selection isn't a hit).
+    fn replace_current(&mut self, cx: &mut Context<Self>) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        let (start, end) = self.selection();
+        let sel = self.selected_text();
+        if sel == self.find_query && start != end {
+            let (b0, b1) = (self.byte_of(start), self.byte_of(end));
+            let replacement = self.replace_query.clone();
+            if let Some(doc) = &mut self.doc {
+                let _ = doc.replace_range(b0..b1, &replacement);
+            }
+            self.anchor = start;
+            self.head = (start.0, start.1 + replacement.chars().count());
+            self.run_find(cx);
+        }
+        cx.notify();
+    }
+    fn replace_all_action(&mut self, cx: &mut Context<Self>) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        let needle = self.find_query.clone();
+        let replacement = self.replace_query.clone();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = self
+            .doc
+            .as_mut()
+            .map(|d| d.replace_all(&needle, &replacement, 1_000_000, &cancel, &|_| {}));
+        match result {
+            Some(Ok(Some(n))) => self.status_msg = format!("已替换 {n} 处"),
+            Some(Ok(None)) => self.status_msg = "全部替换已取消".into(),
+            Some(Err(e)) => self.status_msg = format!("全部替换失败：{e}"),
+            None => {}
+        }
+        self.clamp_caret();
+        self.run_find(cx);
+    }
+    /// Tail poll tick (called from a 500ms loop): refresh if file changed.
+    fn tail_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.tail || self.tail_paused || self.doc.is_none() {
+            return;
+        }
+        let stamp = self.file_stamp();
+        if stamp == self.tail_stamp {
+            return;
+        }
+        let force = stamp.as_ref().map(|s| s.0) == self.tail_stamp.as_ref().map(|s| s.0);
+        self.tail_stamp = stamp;
+        if let Some(doc) = &mut self.doc {
+            match doc.refresh_from_disk(force) {
+                Ok(txtlens_core::RefreshOutcome::Unchanged) => {}
+                Ok(_) => {
+                    self.scroll_to_bottom();
+                    cx.notify();
+                }
+                Err(e) => {
+                    self.status_msg = format!("尾随刷新失败：{e}");
+                    cx.notify();
+                }
+            }
+        }
+    }
+    fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.update_open = true;
+        self.update_ui = UpdateUi::Checking;
+        cx.notify();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let state = update::load_state();
+            let result = update::fetch_manifest(&update::manifest_url()).map(|m| {
+                let prompt = update::should_prompt(&m, update::CURRENT_VERSION, &state, manual);
+                (m, prompt)
+            });
+            let mut state = state;
+            state.last_check_unix = Some(update::now_unix());
+            let _ = update::save_state(&state);
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(80))
+                            .await;
+                    }
+                    Err(_) => break Err("检查线程异常退出".to_string()),
+                }
+            };
+            let _ = this.update(cx, |this: &mut Editor, cx| {
+                this.update_ui = match result {
+                    Ok((m, true)) => UpdateUi::Available(m),
+                    Ok(_) => UpdateUi::Latest,
+                    Err(e) => UpdateUi::Failed(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn download_update(&mut self, cx: &mut Context<Self>) {
+        let manifest = match &self.update_ui {
+            UpdateUi::Available(m) => m.clone(),
+            _ => return,
+        };
+        self.update_ui = UpdateUi::Downloading {
+            downloaded: 0,
+            total: None,
+        };
+        cx.notify();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
+        let (ptx, prx) = std::sync::mpsc::channel::<(u64, Option<u64>)>();
+        std::thread::spawn(move || {
+            let result = update::download_manifest(&manifest, &|p| {
+                let _ = ptx.send((p.downloaded, p.total));
+            });
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| loop {
+            while let Ok((d, t)) = prx.try_recv() {
+                let _ = this.update(cx, |this: &mut Editor, cx| {
+                    this.update_ui = UpdateUi::Downloading {
+                        downloaded: d,
+                        total: t,
+                    };
+                    cx.notify();
+                });
+            }
+            match rx.try_recv() {
+                Ok(result) => {
+                    let _ = this.update(cx, |this: &mut Editor, cx| {
+                        this.update_ui = match result {
+                            Ok(path) => UpdateUi::Downloaded(path),
+                            Err(e) => UpdateUi::Failed(e),
+                        };
+                        cx.notify();
+                    });
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                }
+                Err(_) => break,
+            }
+        })
+        .detach();
+    }
+    /// Dispatch a customizable keybinding action.
+    fn dispatch_kb(&mut self, action: KbAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            KbAction::NewTab => self.new_tab(cx),
+            KbAction::Open => self.open(&Open, window, cx),
+            KbAction::Save => self.save(&Save, window, cx),
+            KbAction::CloseTab => {
+                let i = self.active;
+                self.request_close_tab(i, cx);
+            }
+            KbAction::Undo => self.undo(&Undo, window, cx),
+            KbAction::Redo => self.redo(&Redo, window, cx),
+            KbAction::SelectAll => self.select_all(&SelectAll, window, cx),
+            KbAction::Find => {
+                self.find_open = true;
+                self.find_focus_replace = false;
+                cx.notify();
+            }
+            KbAction::Replace => self.replace_action(&Replace, window, cx),
+            KbAction::ToggleMarkdown => self.toggle_markdown(&ToggleMarkdown, window, cx),
+            KbAction::ToggleTail => self.toggle_tail(&ToggleTail, window, cx),
+            KbAction::ZoomIn => self.zoom(1.0, cx),
+            KbAction::ZoomOut => self.zoom(-1.0, cx),
+            KbAction::ZoomReset => self.zoom_reset(&ZoomReset, window, cx),
+            KbAction::NextTab => self.next_tab(&NextTab, window, cx),
+            KbAction::PrevTab => self.prev_tab(&PrevTab, window, cx),
+            KbAction::DocStart => {
+                // Shift variant extends selection (binding carries shift).
+                self.set_caret((0, 0), false, window, cx);
+            }
+            KbAction::DocEnd => {
+                let line = self.line_count().saturating_sub(1);
+                let col = self.line_chars(line);
+                self.set_caret((line, col), false, window, cx);
+            }
+        }
+    }
+
     // ---- mouse ----
 
     fn pos_for_point(&self, position: Point<Pixels>, editor_top: f32) -> Pos {
-        let y = f32::from(position.y) - editor_top + (self.scroll_y % LINE_HEIGHT as f64) as f32;
-        let first = (self.scroll_y / LINE_HEIGHT as f64) as usize;
-        let line =
-            (first + (y.max(0.0) / LINE_HEIGHT) as usize).min(self.line_count().saturating_sub(1));
-        let x = f32::from(position.x) - self.gutter_width() - TEXT_LEFT_PAD;
+        let y =
+            f32::from(position.y) - editor_top + (self.scroll_y % self.line_height() as f64) as f32;
+        let first = (self.scroll_y / self.line_height() as f64) as usize;
+        let line = (first + (y.max(0.0) / self.line_height()) as usize)
+            .min(self.line_count().saturating_sub(1));
+        let x = f32::from(position.x) - self.gutter_width() - TEXT_LEFT_PAD + self.scroll_x;
         let units = (x / self.char_w).round().max(0.0) as usize;
         let text = self.line_text(line);
         let mut acc = 0usize;
@@ -519,6 +1478,97 @@ impl Editor {
         }
         (line, col)
     }
+
+    /// Scrollbar thumb (top, height) in editor-relative pixels.
+    fn scrollbar_geometry(&self) -> (f32, f32) {
+        let content_h = self.line_count() as f64 * self.line_height() as f64;
+        let thumb_h = if content_h > 0.0 {
+            ((self.viewport_h as f64 * self.viewport_h as f64 / content_h) as f32).max(40.0)
+        } else {
+            self.viewport_h
+        };
+        let max_scroll = self.max_scroll();
+        let fraction = if max_scroll > 0.0 {
+            (self.scroll_y / max_scroll) as f32
+        } else {
+            0.0
+        };
+        ((self.viewport_h - thumb_h) * fraction, thumb_h)
+    }
+
+    fn in_scrollbar(&self, position: Point<Pixels>) -> bool {
+        self.max_scroll() > 0.0
+            && f32::from(position.x) >= self.viewport_w - SCROLLBAR_HIT_W
+            && f32::from(position.y) >= EDITOR_TOP
+            && f32::from(position.y) <= EDITOR_TOP + self.viewport_h
+    }
+
+    /// Single decision point for mouse-down: scrollbar XOR selection.
+    /// (Previously the scrollbar used window-level handlers while the
+    /// editor div had its own mouse-down; GPUI runs window handlers in
+    /// both capture and bubble phases, and the editor's bubble handler
+    /// ran last, re-enabling selection during scrollbar drags.)
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let in_scrollbar = self.in_scrollbar(event.position);
+        self.drag_mode = next_drag_mode(self.drag_mode, in_scrollbar, !in_scrollbar, false);
+        match self.drag_mode {
+            DragMode::Scrollbar => {
+                let (thumb_top, thumb_h) = self.scrollbar_geometry();
+                let y = f32::from(event.position.y) - EDITOR_TOP;
+                if y < thumb_top || y > thumb_top + thumb_h {
+                    // Track press: jump so the thumb centers on the click.
+                    self.scrollbar_grab = thumb_h / 2.0;
+                    self.scrollbar_drag_to(event.position);
+                } else {
+                    self.scrollbar_grab = y - thumb_top;
+                }
+            }
+            DragMode::Select => {
+                let pos = self.pos_for_point(event.position, EDITOR_TOP);
+                self.anchor = pos;
+                self.head = pos;
+                self.goal_col = pos.1;
+                self.caret_visible = true;
+            }
+            DragMode::None => {}
+        }
+        cx.notify();
+    }
+
+    fn scrollbar_drag_to(&mut self, position: Point<Pixels>) {
+        let (_, thumb_h) = self.scrollbar_geometry();
+        let track = (self.viewport_h - thumb_h).max(1.0);
+        let frac =
+            ((f32::from(position.y) - EDITOR_TOP - self.scrollbar_grab) / track).clamp(0.0, 1.0);
+        self.scroll_y = self.max_scroll() * frac as f64;
+    }
+
+    /// Window-level move: follows the drag even outside the editor/window.
+    fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag_mode == DragMode::None {
+            return;
+        }
+        if !event.dragging() {
+            // Button released somewhere we never saw the mouse-up.
+            self.drag_mode = DragMode::None;
+            return;
+        }
+        match self.drag_mode {
+            DragMode::Scrollbar => self.scrollbar_drag_to(event.position),
+            DragMode::Select => {
+                let pos = self.pos_for_point(event.position, EDITOR_TOP);
+                self.head = pos;
+                self.ensure_visible(pos.0);
+            }
+            DragMode::None => {}
+        }
+        cx.notify();
+    }
+
+    fn mouse_up(&mut self) {
+        self.drag_mode = next_drag_mode(self.drag_mode, false, false, true);
+    }
 }
 
 fn char_units(ch: char) -> usize {
@@ -531,36 +1581,67 @@ fn char_units(ch: char) -> usize {
     }
 }
 
-/// Display segments for one line with selection / find-hit backgrounds.
+/// Display segments: (text, background, foreground). `window` is the
+/// char-column window for super-long lines (only that slice is laid out);
+/// sel/hits/highlight ranges are in full-line char columns.
 fn line_segments(
     text: &str,
+    window: (usize, usize),
     sel: Option<(usize, usize)>,
     hits: &[(usize, usize, bool)],
-) -> Vec<(String, Option<u32>)> {
-    let chars: Vec<char> = text.chars().take(MAX_DISPLAY_CHARS).collect();
-    let mut marks: Vec<Option<u32>> = vec![None; chars.len()];
-    if let Some((s, e)) = sel {
-        for m in marks.iter_mut().take(e.min(chars.len())).skip(s) {
-            *m = Some(0xB4D7FF);
-        }
-    }
-    for &(s, e, current) in hits {
-        let color = if current { 0xFFD60A } else { 0xFFF3B0 };
-        for m in marks.iter_mut().take(e.min(chars.len())).skip(s) {
+    syntax: &[(usize, usize, u32)],
+    pal: Palette,
+) -> Vec<(String, Option<u32>, Option<u32>)> {
+    let chars: Vec<char> = text
+        .chars()
+        .skip(window.0)
+        .take(window.1 - window.0)
+        .collect();
+    let mut bg: Vec<Option<u32>> = vec![None; chars.len()];
+    let mut fg: Vec<Option<u32>> = vec![None; chars.len()];
+    let paint = |marks: &mut Vec<Option<u32>>, s: usize, e: usize, color: u32| {
+        let s = s.saturating_sub(window.0);
+        let e = e.saturating_sub(window.0).min(marks.len());
+        for m in marks.iter_mut().take(e).skip(s) {
             *m = Some(color);
         }
+    };
+    for &(s, e, color) in syntax {
+        paint(&mut fg, s, e, color);
     }
-    let mut out: Vec<(String, Option<u32>)> = Vec::new();
-    for (ch, mark) in chars.into_iter().zip(marks) {
+    if let Some((s, e)) = sel {
+        paint(&mut bg, s, e, pal.selection);
+    }
+    for &(s, e, current) in hits {
+        paint(
+            &mut bg,
+            s,
+            e,
+            if current { pal.hit_current } else { pal.hit },
+        );
+    }
+    let mut out: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    for (ch, (b, f)) in chars.into_iter().zip(bg.into_iter().zip(fg)) {
         match out.last_mut() {
-            Some((s, m)) if *m == mark => s.push(ch),
-            _ => out.push((ch.to_string(), mark)),
+            Some((s, ob, of)) if *ob == b && *of == f => s.push(ch),
+            _ => out.push((ch.to_string(), b, f)),
         }
     }
     if out.is_empty() {
-        out.push((String::new(), None));
+        out.push((String::new(), None, None));
     }
     out
+}
+
+/// Char-column window for a line: full line when short, else a 1200-char
+/// slice aligned to the horizontal scroll bucket (256-col alignment).
+fn line_window(total_chars: usize, scroll_x: f32, char_w: f32) -> (usize, usize) {
+    if total_chars <= 3000 {
+        return (0, total_chars.max(1));
+    }
+    let start = ((scroll_x / char_w.max(1.0)) as usize / 256) * 256;
+    let start = start.min(total_chars.saturating_sub(1));
+    (start, (start + 1200).min(total_chars))
 }
 
 impl EntityInputHandler for Editor {
@@ -616,8 +1697,16 @@ impl EntityInputHandler for Editor {
     ) {
         self.marked = None;
         if self.find_open {
-            self.find_query.push_str(new_text);
-            self.run_find(cx);
+            if self.find_focus_replace {
+                self.replace_query.push_str(new_text);
+                cx.notify();
+            } else {
+                self.find_query.push_str(new_text);
+                self.run_find(cx);
+            }
+            return;
+        }
+        if self.md_preview || self.keybind_open || self.about_open || self.update_open {
             return;
         }
         if !new_text.is_empty() {
@@ -711,8 +1800,9 @@ impl Element for EditorOverlay {
     ) -> Self::PrepaintState {
         let ed = self.editor.read(cx);
         let (line, col) = ed.head;
-        let line_top = bounds.top() + px((line as f64 * LINE_HEIGHT as f64 - ed.scroll_y) as f32);
-        let visible = line_top + px(LINE_HEIGHT) > bounds.top() && line_top < bounds.bottom();
+        let line_top =
+            bounds.top() + px((line as f64 * ed.line_height() as f64 - ed.scroll_y) as f32);
+        let visible = line_top + px(ed.line_height()) > bounds.top() && line_top < bounds.bottom();
 
         // Shape the text before the caret (incl. marked text) for exact x.
         let text = ed.line_text(line);
@@ -730,30 +1820,30 @@ impl Element for EditorOverlay {
         };
         let shaped = window
             .text_system()
-            .shape_line(full, px(FONT_SIZE), &[run], None);
+            .shape_line(full, px(ed.font_size()), &[run], None);
         let text_x = bounds.left() + px(ed.gutter_width() + TEXT_LEFT_PAD);
-        let caret_x = text_x + shaped.width();
+        let caret_x = text_x + shaped.width() - px(ed.scroll_x);
         ed.caret_bounds.set(Bounds::new(
             point(caret_x, line_top),
-            size(px(2.), px(LINE_HEIGHT)),
+            size(px(2.), px(ed.line_height())),
         ));
         let caret = (visible && ed.caret_visible && ed.anchor == ed.head).then(|| {
             fill(
                 Bounds::new(
                     point(caret_x, line_top + px(2.)),
-                    size(px(2.), px(LINE_HEIGHT - 4.)),
+                    size(px(2.), px(ed.line_height() - 4.)),
                 ),
-                rgb(0x007AFF),
+                rgb(ed.pal().accent),
             )
         });
         let underline = (visible && !marked.is_empty()).then(|| {
             let start_x = text_x + shaped.x_for_index(prefix.len());
             fill(
                 Bounds::from_corners(
-                    point(start_x, line_top + px(LINE_HEIGHT - 3.)),
-                    point(caret_x, line_top + px(LINE_HEIGHT - 2.)),
+                    point(start_x, line_top + px(ed.line_height() - 3.)),
+                    point(caret_x, line_top + px(ed.line_height() - 2.)),
                 ),
-                rgb(0x1D1D1F),
+                rgb(ed.pal().text),
             )
         });
         OverlayState { caret, underline }
@@ -792,8 +1882,1149 @@ impl Focusable for Editor {
     }
 }
 
+impl Editor {
+    fn menu_action(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            "new_tab" => self.new_tab(cx),
+            "open" => self.open(&Open, window, cx),
+            "save" => self.save(&Save, window, cx),
+            "save_as" => self.save_as_dialog(cx),
+            "close_tab" => {
+                let i = self.active;
+                self.request_close_tab(i, cx);
+            }
+            "undo" => self.undo(&Undo, window, cx),
+            "redo" => self.redo(&Redo, window, cx),
+            "cut" => self.cut(&Cut, window, cx),
+            "copy" => self.copy(&Copy, window, cx),
+            "paste" => self.paste(&Paste, window, cx),
+            "select_all" => self.select_all(&SelectAll, window, cx),
+            "find" => {
+                self.find_open = true;
+                self.find_focus_replace = false;
+                cx.notify();
+            }
+            "replace" => self.replace_action(&Replace, window, cx),
+            "toggle_md" => self.toggle_markdown(&ToggleMarkdown, window, cx),
+            "toggle_tail" => self.toggle_tail(&ToggleTail, window, cx),
+            "toggle_numbers" => {
+                self.settings.show_line_numbers = !self.settings.show_line_numbers;
+                self.persist_settings();
+                cx.notify();
+            }
+            "toggle_dark" => {
+                self.dark = !self.dark;
+                self.settings.dark = Some(self.dark);
+                self.persist_settings();
+                cx.notify();
+            }
+            "zoom_in" => self.zoom(1.0, cx),
+            "zoom_out" => self.zoom(-1.0, cx),
+            "zoom_reset" => self.zoom_reset(&ZoomReset, window, cx),
+            "keybindings" => {
+                self.keybind_open = true;
+                cx.notify();
+            }
+            "check_update" => self.check_update(true, cx),
+            "about" => {
+                self.about_open = true;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Customizable keybindings + modal/find text input routing.
+    /// Fixed navigation keys stay on GPUI KeyBindings (registered in main).
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let ctrl = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control
+        };
+        // Recording a new binding in the keybindings dialog.
+        if let Some(action) = self.recording {
+            if ks.key == "escape" {
+                self.recording = None;
+                self.keybind_msg = String::new();
+                cx.notify();
+                return;
+            }
+            if let Some(binding) =
+                keybind::binding_from_gpui(&ks.key, ctrl, ks.modifiers.shift, ks.modifiers.alt)
+            {
+                if !binding.is_bindable() {
+                    self.keybind_msg = "需要带 Ctrl/Alt 修饰键，避免劫持打字".into();
+                } else if let Some(other) = self.settings.keybindings.conflict(action, &binding) {
+                    // Override: unbind the other action, bind this one.
+                    let _ = self.settings.keybindings.set_binding(action, binding, true);
+                    self.keybind_msg = format!("已覆盖「{}」的绑定", other.label());
+                    self.recording = None;
+                    self.persist_settings();
+                } else {
+                    let _ = self
+                        .settings
+                        .keybindings
+                        .set_binding(action, binding, false);
+                    self.keybind_msg = String::new();
+                    self.recording = None;
+                    self.persist_settings();
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if self.keybind_open {
+            if ks.key == "escape" {
+                self.keybind_open = false;
+                cx.notify();
+            } else if ks.key == "backspace" {
+                self.keybind_search.pop();
+                cx.notify();
+            } else if !ctrl && !ks.modifiers.alt {
+                if let Some(ch) = &ks.key_char {
+                    if ch.chars().all(|c| !c.is_control()) {
+                        self.keybind_search.push_str(ch);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        if self.about_open || self.update_open || self.confirm_close.is_some() {
+            if ks.key == "escape" {
+                self.about_open = false;
+                self.update_open = false;
+                self.confirm_close = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.menu_open.is_some() && ks.key == "escape" {
+            self.menu_open = None;
+            cx.notify();
+            return;
+        }
+        if self.find_open && ks.key == "tab" && !ctrl {
+            self.replace_open = true;
+            self.find_focus_replace = !self.find_focus_replace;
+            cx.notify();
+            return;
+        }
+        // Ctrl+1..9 jump to tab (fixed).
+        if ctrl && ks.key.len() == 1 {
+            if let Some(d) = ks.key.chars().next().and_then(|c| c.to_digit(10)) {
+                if (1..=9).contains(&d) {
+                    let idx = (d as usize - 1).min(self.tabs.len().saturating_sub(1));
+                    self.switch_tab(idx, cx);
+                    return;
+                }
+            }
+        }
+        if let Some(binding) =
+            keybind::binding_from_gpui(&ks.key, ctrl, ks.modifiers.shift, ks.modifiers.alt)
+        {
+            if let Some(action) = self.settings.keybindings.action_for(&binding) {
+                // DocStart/DocEnd shift variants extend selection.
+                if action == KbAction::DocStart && ks.modifiers.shift {
+                    self.set_caret((0, 0), true, window, cx);
+                } else if action == KbAction::DocEnd && ks.modifiers.shift {
+                    let line = self.line_count().saturating_sub(1);
+                    let col = self.line_chars(line);
+                    self.set_caret((line, col), true, window, cx);
+                } else {
+                    self.dispatch_kb(action, window, cx);
+                }
+            }
+        }
+    }
+
+    fn render_empty_state(
+        &self,
+        pal: Palette,
+        recent_items: Vec<(String, String, PathBuf, bool)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let icon = std::sync::Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../txtlens-app/assets/icon-256.png").to_vec(),
+        ));
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(rgb(pal.bg))
+            .font_family("Segoe UI")
+            .child(img(icon).w(px(72.)).h(px(72.)).rounded(px(16.)))
+            .child(
+                div()
+                    .pt(px(16.))
+                    .text_size(px(28.))
+                    .text_color(rgb(pal.text))
+                    .child("TxtLens"),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .text_size(px(14.))
+                    .text_color(rgb(pal.secondary))
+                    .child("像记事本一样简单，大文件秒开、能搜、能改"),
+            )
+            .child(
+                div()
+                    .mt(px(24.))
+                    .w(px(220.))
+                    .h(px(40.))
+                    .rounded(px(10.))
+                    .bg(rgb(pal.accent))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .text_color(rgb(0xFFFFFF))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.opacity(0.9))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e: &MouseDownEvent, window, cx| {
+                            this.open(&Open, window, cx);
+                        }),
+                    )
+                    .child("打开文件  Ctrl+O"),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .w(px(220.))
+                    .h(px(40.))
+                    .rounded(px(10.))
+                    .bg(rgb(pal.input_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .text_color(rgb(pal.text))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.opacity(0.85))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e: &MouseDownEvent, _w, cx| {
+                            this.new_tab(cx);
+                        }),
+                    )
+                    .child("新建文件  Ctrl+N"),
+            )
+            .when(!recent_items.is_empty(), |d| {
+                d.child(
+                    div()
+                        .mt(px(28.))
+                        .w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(pal.tertiary))
+                                .child("最近文件"),
+                        )
+                        .children(recent_items.into_iter().map(
+                            |(name, path_text, path, exists)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(8.))
+                                    .hover(|s| s.bg(rgb(pal.input_bg)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                            if exists {
+                                                this.open_in_tab(path.clone(), cx);
+                                            } else {
+                                                this.recent.retain(|r| r.path != path);
+                                                prefs::save_recent(&this.recent);
+                                                this.status_msg =
+                                                    "文件已不存在，已从最近记录移除".into();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(rgb(if exists {
+                                                pal.text
+                                            } else {
+                                                pal.tertiary
+                                            }))
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(pal.tertiary))
+                                            .overflow_hidden()
+                                            .child(path_text),
+                                    )
+                            },
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .pt(px(20.))
+                    .text_size(px(12.))
+                    .text_color(rgb(pal.tertiary))
+                    .child("Ctrl+F 查找 · Ctrl+Shift+V Markdown 预览 · 拖放文件到窗口打开"),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_editor(
+        &mut self,
+        pal: Palette,
+        rows: Vec<gpui::Div>,
+        frac: f32,
+        thumb_top: f32,
+        thumb_h: f32,
+        entity: Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fs = self.font_size();
+        let lh = self.line_height();
+        div()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .cursor(CursorStyle::IBeam)
+            .font_family("Cascadia Mono")
+            .text_size(px(fs))
+            .line_height(px(lh))
+            .text_color(rgb(pal.text))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                if event.modifiers.control || event.modifiers.platform {
+                    // Ctrl+wheel zoom.
+                    let dy = match event.delta {
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                        ScrollDelta::Lines(p) => p.y * 20.0,
+                    };
+                    if dy > 0.0 {
+                        this.zoom(1.0, cx);
+                    } else if dy < 0.0 {
+                        this.zoom(-1.0, cx);
+                    }
+                    return;
+                }
+                if event.modifiers.shift {
+                    let dx = match event.delta {
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                        ScrollDelta::Lines(p) => p.y * 60.0,
+                    };
+                    this.scroll_x = (this.scroll_x - dx).max(0.0);
+                    cx.notify();
+                    return;
+                }
+                let dy = match event.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                    ScrollDelta::Lines(p) => p.y as f64 * this.line_height() as f64 * 3.0,
+                };
+                this.scroll_y -= dy;
+                this.clamp_scroll();
+                if this.tail {
+                    this.tail_paused = this.scroll_y < this.max_scroll() - 1.0;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.menu_open = None;
+                    this.mouse_down(event, window, cx);
+                }),
+            )
+            .child(
+                canvas(|_, _, _| (), {
+                    let entity = entity.clone();
+                    move |bounds, _, window, cx| {
+                        entity.update(cx, |this, _| {
+                            this.viewport_h = f32::from(bounds.size.height);
+                            this.viewport_w = f32::from(bounds.size.width);
+                        });
+                        let e = entity.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                e.update(cx, |this, cx| this.mouse_move(ev, cx));
+                            }
+                        });
+                        let e = entity.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                                e.update(cx, |this, _| this.mouse_up());
+                            }
+                        });
+                    }
+                })
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-frac))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .child(EditorOverlay {
+                editor: cx.entity(),
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(thumb_top))
+                    .right(px(2.))
+                    .w(px(8.))
+                    .h(px(thumb_h))
+                    .rounded_full()
+                    .bg(gpui::rgba(0x00000040))
+                    .hover(|s| s.bg(gpui::rgba(0x00000066))),
+            )
+            .when(self.find_open, |d| d.child(self.render_find(pal, cx)))
+    }
+
+    fn render_find(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = if self.find_query.is_empty() {
+            String::new()
+        } else if self.find_hits.is_empty() {
+            "无结果".into()
+        } else {
+            format!("{} / {}", self.find_current + 1, self.find_hits.len())
+        };
+        let field = |text: &str, placeholder: &str, focused: bool, pal: Palette| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(pal.input_bg))
+                .when(focused, |d| d.border_1().border_color(rgb(pal.accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(14.))
+                        .text_color(rgb(if text.is_empty() {
+                            pal.tertiary
+                        } else {
+                            pal.text
+                        }))
+                        .child(if text.is_empty() {
+                            placeholder.to_string()
+                        } else {
+                            text.to_string()
+                        }),
+                )
+        };
+        div()
+            .absolute()
+            .top(px(8.))
+            .right(px(12.))
+            .w(px(380.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(rgb(pal.card))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .shadow_lg()
+            .font_family("Segoe UI")
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e: &MouseDownEvent, _w, cx| {
+                                    this.find_focus_replace = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(field(
+                                &self.find_query,
+                                "查找",
+                                !self.find_focus_replace,
+                                pal,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(pal.secondary))
+                            .child(count),
+                    )
+                    .child(self.small_btn("↑", pal, cx, |this, window, cx| {
+                        this.find_step(-1, window, cx)
+                    }))
+                    .child(self.small_btn("↓", pal, cx, |this, window, cx| {
+                        this.find_step(1, window, cx)
+                    }))
+                    .child(self.small_btn("×", pal, cx, |this, _w, cx| {
+                        this.find_open = false;
+                        this.replace_open = false;
+                        cx.notify();
+                    })),
+            )
+            .when(self.replace_open, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .pt(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _e: &MouseDownEvent, _w, cx| {
+                                        this.find_focus_replace = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(field(
+                                    &self.replace_query,
+                                    "替换为",
+                                    self.find_focus_replace,
+                                    pal,
+                                )),
+                        )
+                        .child(
+                            self.small_btn("替换", pal, cx, |this, _w, cx| {
+                                this.replace_current(cx)
+                            }),
+                        )
+                        .child(self.small_btn("全部替换", pal, cx, |this, _w, cx| {
+                            this.replace_all_action(cx)
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .pt(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(pal.tertiary))
+                    .child("Enter 下一个 · Shift+Enter 上一个 · Tab 切换替换框 · Esc 关闭"),
+            )
+    }
+
+    fn small_btn(
+        &self,
+        label: &'static str,
+        pal: Palette,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(pal.input_bg))
+            .text_size(px(12.))
+            .text_color(rgb(pal.text))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.opacity(0.85))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e: &MouseDownEvent, window, cx| {
+                    f(this, window, cx);
+                }),
+            )
+            .child(label)
+    }
+
+    fn modal_card(
+        &self,
+        pal: Palette,
+        width: f32,
+        title: &str,
+        body: gpui::Div,
+    ) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000040))
+            .font_family("Segoe UI")
+            .child(
+                div()
+                    .w(px(width))
+                    .p(px(20.))
+                    .rounded(px(16.))
+                    .bg(rgb(pal.card))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .text_color(rgb(pal.text))
+                            .child(title.to_string()),
+                    )
+                    .child(body),
+            )
+    }
+
+    fn render_confirm_close(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self.active_label();
+        self.modal_card(
+            pal,
+            360.,
+            "未保存的修改",
+            div()
+                .child(
+                    div()
+                        .pt(px(10.))
+                        .text_size(px(13.))
+                        .text_color(rgb(pal.secondary))
+                        .child(format!("「{label}」有未保存的修改，关闭前要保存吗？")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .pt(px(18.))
+                        .child(self.small_btn("取消", pal, cx, |this, _w, cx| {
+                            this.confirm_close = None;
+                            cx.notify();
+                        }))
+                        .child(self.small_btn("放弃修改", pal, cx, |this, _w, cx| {
+                            let idx = this.active;
+                            this.close_tab_now(idx, cx);
+                        }))
+                        .child(self.small_btn("保存并关闭", pal, cx, |this, window, cx| {
+                            if this.path.is_none() {
+                                this.save_as_dialog(cx);
+                            } else {
+                                this.save(&Save, window, cx);
+                                if !this.doc.as_ref().is_some_and(|d| d.is_dirty()) {
+                                    let idx = this.active;
+                                    this.close_tab_now(idx, cx);
+                                }
+                            }
+                        })),
+                ),
+        )
+    }
+
+    fn render_about(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = std::sync::Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../txtlens-app/assets/icon-256.png").to_vec(),
+        ));
+        self.modal_card(
+            pal,
+            360.,
+            "关于 TxtLens",
+            div()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(12.))
+                        .child(img(icon).w(px(64.)).h(px(64.)).rounded(px(14.)))
+                        .child(
+                            div()
+                                .pt(px(10.))
+                                .text_size(px(14.))
+                                .text_color(rgb(pal.text))
+                                .child(format!("TxtLens v{}", update::CURRENT_VERSION)),
+                        )
+                        .child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(12.))
+                                .text_color(rgb(pal.secondary))
+                                .child("像记事本一样简单，大文件秒开、能搜、能改"),
+                        )
+                        .child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(12.))
+                                .text_color(rgb(pal.tertiary))
+                                .child("github.com/w0520yb-cyber/txtlens"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .pt(px(16.))
+                        .child(self.small_btn("关闭", pal, cx, |this, _w, cx| {
+                            this.about_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    fn render_keybindings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let search = self.keybind_search.to_lowercase();
+        let mut rows: Vec<gpui::Div> = Vec::new();
+        let mut last_group = "";
+        for action in KbAction::ALL {
+            if !search.is_empty()
+                && !action.label().to_lowercase().contains(&search)
+                && !self
+                    .settings
+                    .keybindings
+                    .primary_display(*action)
+                    .to_lowercase()
+                    .contains(&search)
+            {
+                continue;
+            }
+            if action.group() != last_group {
+                last_group = action.group();
+                rows.push(
+                    div()
+                        .pt(px(10.))
+                        .text_size(px(12.))
+                        .text_color(rgb(pal.tertiary))
+                        .child(last_group.to_string()),
+                );
+            }
+            let recording = self.recording == Some(*action);
+            let action = *action;
+            rows.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(rgb(pal.input_bg)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .text_color(rgb(pal.text))
+                            .child(action.label().to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(if recording { pal.accent } else { pal.secondary }))
+                            .child(if recording {
+                                "按下新组合键…（Esc 取消）".to_string()
+                            } else {
+                                self.settings.keybindings.primary_display(action)
+                            }),
+                    )
+                    .child(div().ml(px(10.)).child(self.small_btn(
+                        "修改",
+                        pal,
+                        cx,
+                        move |this, _w, cx| {
+                            this.recording = Some(action);
+                            cx.notify();
+                        },
+                    ))),
+            );
+        }
+        self.modal_card(
+            pal,
+            520.,
+            "快捷键",
+            div()
+                .child(
+                    div()
+                        .mt(px(12.))
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgb(pal.input_bg))
+                        .flex()
+                        .items_center()
+                        .text_size(px(13.))
+                        .text_color(rgb(if self.keybind_search.is_empty() {
+                            pal.tertiary
+                        } else {
+                            pal.text
+                        }))
+                        .child(if self.keybind_search.is_empty() {
+                            "搜索快捷键…".to_string()
+                        } else {
+                            self.keybind_search.clone()
+                        }),
+                )
+                .when(!self.keybind_msg.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .pt(px(8.))
+                            .text_size(px(12.))
+                            .text_color(rgb(0xFF3B30))
+                            .child(self.keybind_msg.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .max_h(px(420.))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .pt(px(14.))
+                        .child(self.small_btn("恢复默认", pal, cx, |this, _w, cx| {
+                            this.settings.keybindings.reset_defaults();
+                            this.persist_settings();
+                            cx.notify();
+                        }))
+                        .child(self.small_btn("关闭", pal, cx, |this, _w, cx| {
+                            this.keybind_open = false;
+                            this.recording = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    fn render_update(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, body_text, show_download, show_install) = match &self.update_ui {
+            UpdateUi::Idle => ("检查更新", String::new(), false, false),
+            UpdateUi::Checking => ("检查更新", "正在检查…".into(), false, false),
+            UpdateUi::Latest => (
+                "已是最新版本",
+                format!("当前 v{} 已是最新。", update::CURRENT_VERSION),
+                false,
+                false,
+            ),
+            UpdateUi::Available(m) => (
+                "发现新版本",
+                format!(
+                    "v{} → v{}\n\n{}",
+                    update::CURRENT_VERSION,
+                    m.version,
+                    m.notes
+                ),
+                true,
+                false,
+            ),
+            UpdateUi::Downloading { downloaded, total } => (
+                "正在下载",
+                match total {
+                    Some(t) if *t > 0 => format!(
+                        "{} / {}（{}%）",
+                        update::format_bytes(*downloaded),
+                        update::format_bytes(*t),
+                        downloaded * 100 / t
+                    ),
+                    _ => update::format_bytes(*downloaded),
+                },
+                false,
+                false,
+            ),
+            UpdateUi::Downloaded(_) => (
+                "下载完成",
+                "安装包已下载，点「立即安装」启动安装。".into(),
+                false,
+                true,
+            ),
+            UpdateUi::Failed(e) => ("更新失败", e.clone(), false, false),
+        };
+        self.modal_card(
+            pal,
+            420.,
+            title,
+            div()
+                .child(
+                    div()
+                        .pt(px(10.))
+                        .text_size(px(13.))
+                        .text_color(rgb(pal.secondary))
+                        .child(body_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .pt(px(18.))
+                        .child(self.small_btn("稍后", pal, cx, |this, _w, cx| {
+                            this.update_open = false;
+                            cx.notify();
+                        }))
+                        .when(show_download, |d| {
+                            d.child(self.small_btn("下载更新", pal, cx, |this, _w, cx| {
+                                this.download_update(cx);
+                            }))
+                        })
+                        .when(show_install, |d| {
+                            d.child(self.small_btn("立即安装", pal, cx, |this, _w, cx| {
+                                if let UpdateUi::Downloaded(path) = &this.update_ui {
+                                    let path = path.clone();
+                                    match update::open_installer(&path) {
+                                        Ok(()) => this.update_open = false,
+                                        Err(e) => this.update_ui = UpdateUi::Failed(e),
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                        }),
+                ),
+        )
+    }
+
+    fn render_markdown(&mut self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let blocks = self.md_blocks.clone();
+        let width = (self.viewport_w - 96.0).clamp(320.0, 1100.0);
+        let inline_div = |inlines: &[markdown::Inline], size: f32, pal: Palette| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .children(inlines.iter().map(|i| {
+                    let (text, bold, color, bg) = match i {
+                        markdown::Inline::Text(t) => (t.clone(), false, pal.text, None),
+                        markdown::Inline::Bold(t) => (t.clone(), true, pal.text, None),
+                        markdown::Inline::Italic(t) => (t.clone(), false, pal.text, None),
+                        markdown::Inline::Strike(t) => (t.clone(), false, pal.secondary, None),
+                        markdown::Inline::Code(t) => {
+                            (t.clone(), false, pal.text, Some(pal.code_bg))
+                        }
+                        markdown::Inline::Link { text, .. } => {
+                            (text.clone(), false, pal.accent, None)
+                        }
+                    };
+                    div()
+                        .text_size(px(size))
+                        .line_height(px(size * 1.65))
+                        .text_color(rgb(color))
+                        .when(bold, |d| d.font_weight(gpui::FontWeight::BOLD))
+                        .when_some(bg, |d, c| d.bg(rgb(c)).rounded(px(4.)).px(px(4.)))
+                        .child(text)
+                }))
+        };
+        let mut items: Vec<gpui::Div> = Vec::new();
+        let mut ordered_counter = 0usize;
+        for block in &blocks {
+            match block {
+                markdown::Block::Heading { level, text } => {
+                    ordered_counter = 0;
+                    let size = match level {
+                        1 => 28.0,
+                        2 => 22.0,
+                        3 => 18.0,
+                        _ => 16.0,
+                    };
+                    items.push(
+                        div()
+                            .pt(px(18.))
+                            .pb(px(6.))
+                            .text_size(px(size))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text))
+                            .child(text.clone()),
+                    );
+                }
+                markdown::Block::Paragraph(inlines) => {
+                    ordered_counter = 0;
+                    items.push(div().py(px(5.)).child(inline_div(inlines, 15.0, pal)));
+                }
+                markdown::Block::CodeBlock(code) => {
+                    ordered_counter = 0;
+                    items.push(
+                        div()
+                            .my(px(8.))
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(pal.code_bg))
+                            .font_family("Cascadia Mono")
+                            .text_size(px(13.5))
+                            .line_height(px(13.5 * 1.5))
+                            .text_color(rgb(pal.text))
+                            .child(code.clone()),
+                    );
+                }
+                markdown::Block::Quote(inlines) => {
+                    ordered_counter = 0;
+                    items.push(
+                        div()
+                            .my(px(8.))
+                            .pl(px(14.))
+                            .border_l_2()
+                            .border_color(rgb(pal.border))
+                            .child(inline_div(inlines, 15.0, pal)),
+                    );
+                }
+                markdown::Block::List { items: list } => {
+                    for (depth, ordered, inlines) in list {
+                        let marker = if *ordered {
+                            ordered_counter += 1;
+                            format!("{ordered_counter}. ")
+                        } else {
+                            "• ".to_string()
+                        };
+                        items.push(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .py(px(2.))
+                                .pl(px(24.0 * (*depth as f32 + 1.0)))
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .text_color(rgb(pal.secondary))
+                                        .child(marker),
+                                )
+                                .child(inline_div(inlines, 15.0, pal)),
+                        );
+                    }
+                }
+                markdown::Block::Table { headers, rows } => {
+                    ordered_counter = 0;
+                    let cols = headers.len().max(1);
+                    let col_w = width / cols as f32;
+                    let mut table = div()
+                        .my(px(10.))
+                        .flex()
+                        .flex_col()
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .rounded(px(8.));
+                    table = table.child(div().flex().flex_row().bg(rgb(pal.chrome)).children(
+                        headers.iter().map(|h| {
+                            div()
+                                .w(px(col_w))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(pal.text))
+                                .child(h.clone())
+                        }),
+                    ));
+                    for row in rows {
+                        table = table.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .border_t_1()
+                                .border_color(rgb(pal.border))
+                                .children(row.iter().map(|c| {
+                                    div()
+                                        .w(px(col_w))
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .text_size(px(14.))
+                                        .text_color(rgb(pal.text))
+                                        .child(c.clone())
+                                })),
+                        );
+                    }
+                    items.push(table);
+                }
+                markdown::Block::Rule => {
+                    ordered_counter = 0;
+                    items.push(div().my(px(16.)).h(px(1.)).bg(rgb(pal.border)));
+                }
+            }
+        }
+        div()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .bg(rgb(pal.bg))
+            .font_family("Segoe UI")
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _w, cx| {
+                let dy = match event.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                    ScrollDelta::Lines(p) => p.y as f64 * 60.0,
+                };
+                this.md_scroll = (this.md_scroll - dy).max(0.0);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-(self.md_scroll as f32)))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(width))
+                            .py(px(24.))
+                            .flex()
+                            .flex_col()
+                            .children(items),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .right(px(16.))
+                    .px(px(14.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(rgb(pal.accent))
+                    .text_size(px(13.))
+                    .text_color(rgb(0xFFFFFF))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.opacity(0.9))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e: &MouseDownEvent, window, cx| {
+                            this.toggle_markdown(&ToggleMarkdown, window, cx);
+                        }),
+                    )
+                    .child("✎ 编辑  Ctrl+Shift+V"),
+            )
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fs = self.font_size();
+        let lh = self.line_height();
         // Measure monospace advance once per frame from the text system.
         let style = window.text_style();
         let probe: SharedString = "MMMMMMMMMM".into();
@@ -808,22 +3039,50 @@ impl Render for Editor {
         self.char_w = f32::from(
             window
                 .text_system()
-                .shape_line(probe, px(FONT_SIZE), &[run], None)
+                .shape_line(probe, px(fs), &[run], None)
                 .width(),
         ) / 10.0;
 
         let total = self.line_count();
-        let first = (self.scroll_y / LINE_HEIGHT as f64) as usize;
-        let frac = (self.scroll_y % LINE_HEIGHT as f64) as f32;
-        let visible_count = (self.viewport_h / LINE_HEIGHT) as usize + 2;
+        let first = (self.scroll_y / lh as f64) as usize;
+        let frac = (self.scroll_y % lh as f64) as f32;
+        let visible_count = (self.viewport_h / lh) as usize + 2;
         let (sel_start, sel_end) = self.selection();
         let gutter_w = self.gutter_width();
         let query_chars = self.find_query.chars().count();
 
+        let pal = self.pal();
+        let lang = self
+            .path
+            .as_ref()
+            .and_then(|p| highlight::Language::from_path(p));
+        let show_numbers = self.settings.show_line_numbers;
         let mut rows = Vec::new();
         for line in first..(first + visible_count).min(total) {
-            let mut text = self.line_text(line);
-            if line == self.head.0 {
+            // Super-long lines: decode only a byte window around scroll_x.
+            let byte_len = self
+                .doc
+                .as_ref()
+                .and_then(|d| d.line_byte_len(line))
+                .unwrap_or(0);
+            let mut text = if byte_len > 8192 {
+                let start_byte =
+                    ((self.scroll_x / self.char_w.max(1.0)) as usize).saturating_mul(1);
+                self.doc
+                    .as_ref()
+                    .and_then(|d| d.line_text_range(line, start_byte.saturating_sub(1024), 6144))
+                    .unwrap_or_default()
+            } else {
+                self.line_text(line)
+            };
+            let window_offset_chars = if byte_len > 8192 {
+                // Approximate: bytes before window / avg bytes per char is
+                // unknowable cheaply; ASCII logs (the common case) are exact.
+                ((self.scroll_x / self.char_w.max(1.0)) as usize).saturating_sub(1024)
+            } else {
+                0
+            };
+            if line == self.head.0 && byte_len <= 8192 {
                 if let Some(marked) = &self.marked {
                     let byte = text
                         .char_indices()
@@ -833,14 +3092,25 @@ impl Render for Editor {
                     text.insert_str(byte, marked);
                 }
             }
+            let total_chars = text.chars().count() + window_offset_chars;
+            let win = line_window(total_chars, self.scroll_x, self.char_w);
+            let local_win = (
+                win.0.saturating_sub(window_offset_chars),
+                win.1
+                    .saturating_sub(window_offset_chars)
+                    .max(win.0.saturating_sub(window_offset_chars) + 1),
+            );
             let sel = if sel_start != sel_end && line >= sel_start.0 && line <= sel_end.0 {
                 let s = if line == sel_start.0 { sel_start.1 } else { 0 };
                 let e = if line == sel_end.0 {
                     sel_end.1
                 } else {
-                    text.chars().count()
+                    total_chars
                 };
-                Some((s, e))
+                Some((
+                    s.saturating_sub(window_offset_chars),
+                    e.saturating_sub(window_offset_chars),
+                ))
             } else {
                 None
             };
@@ -853,52 +3123,91 @@ impl Render for Editor {
                     }
                     if let Some(doc) = &self.doc {
                         let pos = doc.line_col_of_offset(hit.byte_offset);
-                        hits.push((pos.1, pos.1 + query_chars, i == self.find_current));
+                        hits.push((
+                            pos.1.saturating_sub(window_offset_chars),
+                            pos.1.saturating_sub(window_offset_chars) + query_chars,
+                            i == self.find_current,
+                        ));
                     }
                 }
             }
-            let segments = line_segments(&text, sel, &hits);
+            let syntax: Vec<(usize, usize, u32)> = match lang {
+                Some(l) => {
+                    // Byte ranges -> char ranges for the visible text.
+                    let byte_to_char: Vec<usize> = {
+                        let mut v = vec![0usize; text.len() + 1];
+                        let mut ci = 0usize;
+                        for (bi, _) in text.char_indices() {
+                            v[bi] = ci;
+                            ci += 1;
+                        }
+                        v[text.len()] = ci;
+                        // Fill gaps (continuation bytes) with last char index.
+                        let mut last = 0;
+                        for x in v.iter_mut() {
+                            if *x == 0 && last != 0 {
+                                *x = last;
+                            } else {
+                                last = *x;
+                            }
+                        }
+                        v
+                    };
+                    l.spans(&text)
+                        .into_iter()
+                        .map(|(r, kind)| {
+                            (
+                                byte_to_char[r.start.min(text.len())],
+                                byte_to_char[r.end.min(text.len())],
+                                highlight::color(kind, self.dark),
+                            )
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            let segments = line_segments(&text, local_win, sel, &hits, &syntax, pal);
             let is_cursor = line == self.head.0;
             rows.push(
                 div()
                     .flex()
                     .flex_row()
-                    .h(px(LINE_HEIGHT))
+                    .h(px(lh))
                     .flex_shrink_0()
-                    .when(is_cursor, |d| d.bg(rgb(0xF5F5F7)))
-                    .child(
-                        div()
-                            .w(px(gutter_w))
-                            .flex_shrink_0()
-                            .pr(px(12.))
-                            .text_right()
-                            .text_size(px(12.))
-                            .text_color(if is_cursor {
-                                rgb(0x6E6E73)
-                            } else {
-                                rgb(0xAEAEB2)
-                            })
-                            .child(format!("{}", line + 1)),
-                    )
+                    .when(is_cursor, |d| d.bg(rgb(pal.current_line)))
+                    .when(show_numbers, |d| {
+                        d.child(
+                            div()
+                                .w(px(gutter_w))
+                                .flex_shrink_0()
+                                .pr(px(12.))
+                                .text_right()
+                                .text_size(px(12.))
+                                .text_color(rgb(if is_cursor {
+                                    pal.secondary
+                                } else {
+                                    pal.tertiary
+                                }))
+                                .child(format!("{}", line + 1)),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .pl(px(TEXT_LEFT_PAD))
+                            .pl(px(TEXT_LEFT_PAD
+                                - (win.0 as f32 * self.char_w - self.scroll_x).max(0.0)))
                             .whitespace_nowrap()
-                            .children(segments.into_iter().map(|(s, mark)| {
-                                div().when_some(mark, |d, c| d.bg(rgb(c))).child(s)
+                            .children(segments.into_iter().map(|(s, bg, fg)| {
+                                div()
+                                    .when_some(bg, |d, c| d.bg(rgb(c)))
+                                    .when_some(fg, |d, c| d.text_color(rgb(c)))
+                                    .child(s)
                             })),
                     ),
             );
         }
 
-        let file_label = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未打开文件".into());
         let dirty = self.doc.as_ref().is_some_and(|d| d.is_dirty());
         let encoding = self
             .doc
@@ -906,38 +3215,116 @@ impl Render for Editor {
             .map(|d| d.encoding_name().to_string())
             .unwrap_or_else(|| "UTF-8".into());
 
-        let menu_item = |label: &'static str| {
-            div()
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .text_size(px(13.))
-                .text_color(rgb(0x6E6E73))
-                .hover(|s| s.bg(gpui::rgba(0x0000000D)).text_color(rgb(0x1D1D1F)))
-                .child(label)
-        };
-
-        // Scrollbar geometry (f64 fraction).
-        let content_h = total as f64 * LINE_HEIGHT as f64;
-        let thumb_h = if content_h > 0.0 {
-            ((self.viewport_h as f64 * self.viewport_h as f64 / content_h) as f32).max(40.0)
-        } else {
-            self.viewport_h
-        };
-        let max_scroll = self.max_scroll();
-        let fraction = if max_scroll > 0.0 {
-            (self.scroll_y / max_scroll) as f32
-        } else {
-            0.0
-        };
-        let thumb_top = (self.viewport_h - thumb_h) * fraction;
+        let (thumb_top, thumb_h) = self.scrollbar_geometry();
         let entity = cx.entity();
+        let kb = &self.settings.keybindings;
+        let hint = |a: KbAction| kb.primary_display(a);
+        // Menu definitions: (title, [(label, hint, menu_action_id)])
+        type MenuItems = Vec<(String, String, &'static str)>;
+        let menus: Vec<(&str, MenuItems)> = vec![
+            (
+                "文件",
+                vec![
+                    ("新建标签".into(), hint(KbAction::NewTab), "new_tab"),
+                    ("打开文件…".into(), hint(KbAction::Open), "open"),
+                    ("保存".into(), hint(KbAction::Save), "save"),
+                    ("另存为…".into(), String::new(), "save_as"),
+                    ("关闭标签".into(), hint(KbAction::CloseTab), "close_tab"),
+                ],
+            ),
+            (
+                "编辑",
+                vec![
+                    ("撤销".into(), hint(KbAction::Undo), "undo"),
+                    ("重做".into(), hint(KbAction::Redo), "redo"),
+                    ("剪切".into(), "Ctrl+X".into(), "cut"),
+                    ("复制".into(), "Ctrl+C".into(), "copy"),
+                    ("粘贴".into(), "Ctrl+V".into(), "paste"),
+                    ("全选".into(), hint(KbAction::SelectAll), "select_all"),
+                    ("查找".into(), hint(KbAction::Find), "find"),
+                    ("查找替换".into(), hint(KbAction::Replace), "replace"),
+                ],
+            ),
+            (
+                "视图",
+                vec![
+                    (
+                        if self.md_preview {
+                            "✓ Markdown 预览".into()
+                        } else {
+                            "Markdown 预览".into()
+                        },
+                        hint(KbAction::ToggleMarkdown),
+                        "toggle_md",
+                    ),
+                    (
+                        if self.tail {
+                            "✓ 日志尾随".into()
+                        } else {
+                            "日志尾随".into()
+                        },
+                        hint(KbAction::ToggleTail),
+                        "toggle_tail",
+                    ),
+                    (
+                        if self.settings.show_line_numbers {
+                            "✓ 行号".into()
+                        } else {
+                            "行号".into()
+                        },
+                        String::new(),
+                        "toggle_numbers",
+                    ),
+                    (
+                        if self.dark {
+                            "✓ 深色模式".into()
+                        } else {
+                            "深色模式".into()
+                        },
+                        String::new(),
+                        "toggle_dark",
+                    ),
+                    ("放大字号".into(), hint(KbAction::ZoomIn), "zoom_in"),
+                    ("缩小字号".into(), hint(KbAction::ZoomOut), "zoom_out"),
+                    ("恢复字号".into(), hint(KbAction::ZoomReset), "zoom_reset"),
+                ],
+            ),
+            (
+                "帮助",
+                vec![
+                    ("快捷键".into(), String::new(), "keybindings"),
+                    ("检查更新".into(), String::new(), "check_update"),
+                    ("关于 TxtLens".into(), String::new(), "about"),
+                ],
+            ),
+        ];
+        let menu_open = self.menu_open;
+        let is_empty = self.doc.is_none() && self.untitled.is_none();
+        let recent_items: Vec<(String, String, PathBuf, bool)> = self
+            .recent
+            .iter()
+            .take(6)
+            .map(|r| {
+                let name = r
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| r.path.display().to_string());
+                (
+                    name,
+                    r.path.display().to_string(),
+                    r.path.clone(),
+                    r.path.exists(),
+                )
+            })
+            .collect();
+        let tab_items: Vec<(String, bool)> =
+            (0..self.tabs.len()).map(|i| self.tab_label(i)).collect();
+        let active = self.active;
 
         div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(0xFFFFFF))
+            .flex().flex_col().size_full()
+            .bg(rgb(pal.bg))
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::backspace))
@@ -962,302 +3349,163 @@ impl Render for Editor {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::select_all))
-            // Menu bar placeholder.
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::new_tab_action))
+            .on_action(cx.listener(Self::close_tab_action))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::prev_tab))
+            .on_action(cx.listener(Self::replace_action))
+            .on_action(cx.listener(Self::toggle_markdown))
+            .on_action(cx.listener(Self::toggle_tail))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::select_page_up))
+            .on_action(cx.listener(Self::select_page_down))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                for p in paths.paths() {
+                    this.open_in_tab(p.clone(), cx);
+                }
+            }))
+            // Menu bar with dropdowns.
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(30.))
-                    .px(px(6.))
-                    .bg(rgb(0xF6F6F6))
-                    .border_b_1()
-                    .border_color(rgb(0xE5E5E5))
+                div().relative().flex().flex_row().items_center().h(px(30.)).px(px(6.))
+                    .bg(rgb(pal.chrome)).border_b_1().border_color(rgb(pal.border))
                     .font_family("Segoe UI")
-                    .child(menu_item("文件"))
-                    .child(menu_item("编辑"))
-                    .child(menu_item("视图"))
-                    .child(menu_item("帮助"))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .pr(px(8.))
-                            .text_size(px(12.))
-                            .text_color(rgb(0xAEAEB2))
-                            .child("TxtLens GPUI（阶段一）"),
-                    ),
-            )
-            // Tab bar placeholder: single tab.
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(32.))
-                    .px(px(8.))
-                    .bg(rgb(0xF6F6F6))
-                    .border_b_1()
-                    .border_color(rgb(0xE5E5E5))
-                    .font_family("Segoe UI")
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .py(px(4.))
-                            .rounded(px(8.))
-                            .bg(rgb(0xFFFFFF))
-                            .text_size(px(13.))
-                            .text_color(rgb(0x1D1D1F))
-                            .child(if dirty {
-                                format!("● {file_label}")
-                            } else {
-                                file_label.clone()
-                            }),
-                    ),
-            )
-            // Editor area.
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .overflow_hidden()
-                    .cursor(CursorStyle::IBeam)
-                    .font_family("Cascadia Mono")
-                    .text_size(px(FONT_SIZE))
-                    .line_height(px(LINE_HEIGHT))
-                    .text_color(rgb(0x2C2C2E))
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                        let dy = match event.delta {
-                            ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
-                            ScrollDelta::Lines(p) => p.y as f64 * LINE_HEIGHT as f64 * 3.0,
-                        };
-                        this.scroll_y -= dy;
-                        this.clamp_scroll();
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            let top = 30.0 + 32.0;
-                            let pos = this.pos_for_point(event.position, top);
-                            this.anchor = pos;
-                            this.head = pos;
-                            this.goal_col = pos.1;
-                            this.selecting = true;
-                            this.caret_visible = true;
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                        if this.selecting && event.dragging() {
-                            let pos = this.pos_for_point(event.position, 62.0);
-                            this.head = pos;
-                            this.ensure_visible(pos.0);
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
-                            this.selecting = false;
-                        }),
-                    )
-                    .child(
-                        canvas(|_, _, _| (), {
-                            let entity = entity.clone();
-                            move |bounds, _, _window, cx| {
-                                entity.update(cx, |this, _| {
-                                    this.viewport_h = f32::from(bounds.size.height);
-                                    this.viewport_w = f32::from(bounds.size.width);
-                                });
-                            }
-                        })
-                        .absolute()
-                        .size_full(),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(-frac))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    )
-                    .when(total == 0, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family("Segoe UI")
-                                .text_size(px(14.))
-                                .text_color(rgb(0xAEAEB2))
-                                .child("Ctrl+O 打开文件，或以文件路径为参数启动"),
-                        )
-                    })
-                    .child(EditorOverlay {
-                        editor: cx.entity(),
-                    })
-                    // Scrollbar thumb with drag (capture via window mouse events).
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(thumb_top))
-                            .right(px(2.))
-                            .w(px(8.))
-                            .h(px(thumb_h))
-                            .rounded_full()
-                            .bg(gpui::rgba(0x00000040))
-                            .hover(|s| s.bg(gpui::rgba(0x00000066)))
+                    .children(menus.into_iter().enumerate().map(|(mi, (title, items))| {
+                        div().relative()
                             .child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |thumb_bounds, _, window, _| {
-                                        let e = entity.clone();
-                                        window.on_mouse_event(
-                                            move |ev: &MouseDownEvent, _, _, cx| {
-                                                if thumb_bounds.contains(&ev.position) {
-                                                    e.update(cx, |this, _| {
-                                                        this.scrollbar_drag = Some(
-                                                            f32::from(ev.position.y)
-                                                                - f32::from(thumb_bounds.top()),
-                                                        );
-                                                        this.selecting = false;
-                                                    });
-                                                }
-                                            },
-                                        );
-                                        let e = entity.clone();
-                                        window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
-                                            e.update(cx, |this, _| this.scrollbar_drag = None);
-                                        });
-                                        let e = entity.clone();
-                                        window.on_mouse_event(
-                                            move |ev: &MouseMoveEvent, _, _, cx| {
-                                                if !ev.dragging() {
-                                                    return;
-                                                }
-                                                e.update(cx, |this, cx| {
-                                                    if let Some(grab) = this.scrollbar_drag {
-                                                        let track =
-                                                            (this.viewport_h - thumb_h).max(1.0);
-                                                        let frac = ((f32::from(ev.position.y)
-                                                            - 62.0
-                                                            - grab)
-                                                            / track)
-                                                            .clamp(0.0, 1.0);
-                                                        this.scroll_y =
-                                                            this.max_scroll() * frac as f64;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            },
-                                        );
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                    )
-                    // Find popup (basic).
-                    .when(self.find_open, |d| {
-                        let count = if self.find_query.is_empty() {
-                            String::new()
-                        } else if self.find_hits.is_empty() {
-                            "无结果".into()
-                        } else {
-                            format!("{} / {}", self.find_current + 1, self.find_hits.len())
-                        };
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(8.))
-                                .right(px(12.))
-                                .w(px(360.))
-                                .p(px(12.))
-                                .rounded(px(12.))
-                                .bg(rgb(0xFFFFFF))
-                                .border_1()
-                                .border_color(rgb(0xE5E5E5))
-                                .shadow_lg()
-                                .font_family("Segoe UI")
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .h(px(32.))
-                                        .px(px(10.))
-                                        .rounded(px(8.))
-                                        .bg(rgb(0xF0F0F2))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_size(px(14.))
-                                                .text_color(rgb(0x1D1D1F))
-                                                .child(if self.find_query.is_empty() {
-                                                    "查找".to_string()
-                                                } else {
-                                                    self.find_query.clone()
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(0x6E6E73))
-                                                .child(count),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .pt(px(6.))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(0xAEAEB2))
-                                        .child("Enter 下一个 · Shift+Enter 上一个 · Esc 关闭"),
-                                ),
-                        )
-                    }),
+                                div().px(px(10.)).py(px(4.)).rounded(px(5.))
+                                    .text_size(px(13.)).text_color(rgb(pal.secondary))
+                                    .when(menu_open == Some(mi), |d| d.bg(rgb(pal.input_bg)).text_color(rgb(pal.text)))
+                                    .hover(|s| s.bg(rgb(pal.input_bg)).text_color(rgb(pal.text)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                        this.menu_open = if this.menu_open == Some(mi) { None } else { Some(mi) };
+                                        cx.notify();
+                                    }))
+                                    .child(title),
+                            )
+                            .when(menu_open == Some(mi), |d| d.child(
+                                div().absolute().top(px(28.)).left_0().w(px(240.)).p(px(4.))
+                                    .rounded(px(8.)).bg(rgb(pal.card)).border_1()
+                                    .border_color(rgb(pal.border)).shadow_lg()
+                                    .children(items.into_iter().map(|(label, hint_text, action_id)| {
+                                        div().flex().flex_row().items_center().h(px(28.))
+                                            .px(px(10.)).rounded(px(5.))
+                                            .hover(|s| s.bg(rgb(pal.input_bg)))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, window, cx| {
+                                                this.menu_open = None;
+                                                this.menu_action(action_id, window, cx);
+                                            }))
+                                            .child(div().flex_1().text_size(px(13.)).text_color(rgb(pal.text)).child(label))
+                                            .child(div().text_size(px(12.)).text_color(rgb(pal.tertiary)).child(hint_text))
+                                    })),
+                            ))
+                    }))
+                    .child(div().ml_auto().pr(px(8.)).text_size(px(12.)).text_color(rgb(pal.tertiary))
+                        .child(format!("TxtLens v{}", update::CURRENT_VERSION))),
             )
+            // Tab bar.
+            .child(
+                div().flex().flex_row().items_center().h(px(32.)).px(px(8.)).gap(px(4.))
+                    .bg(rgb(pal.chrome)).border_b_1().border_color(rgb(pal.border))
+                    .font_family("Segoe UI").overflow_hidden()
+                    .children(tab_items.into_iter().enumerate().map(|(i, (label, tab_dirty))| {
+                        div().flex().flex_row().items_center().gap(px(6.))
+                            .px(px(12.)).py(px(4.)).rounded(px(8.))
+                            .when(i == active, |d| d.bg(rgb(pal.tab_active)))
+                            .hover(|s| s.bg(rgb(pal.input_bg)))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                this.switch_tab(i, cx);
+                            }))
+                            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                this.request_close_tab(i, cx);
+                            }))
+                            .child(div().text_size(px(13.))
+                                .text_color(rgb(if i == active { pal.text } else { pal.secondary }))
+                                .child(if tab_dirty { format!("● {label}") } else { label }))
+                            .child(
+                                div().text_size(px(12.)).text_color(rgb(pal.tertiary))
+                                    .hover(|s| s.text_color(rgb(pal.text)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.request_close_tab(i, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                    }))
+                    .child(
+                        div().px(px(8.)).py(px(4.)).rounded(px(8.))
+                            .text_size(px(15.)).text_color(rgb(pal.secondary))
+                            .hover(|s| s.bg(rgb(pal.input_bg)))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _e: &MouseDownEvent, _w, cx| {
+                                this.new_tab(cx);
+                            }))
+                            .child("+"),
+                    ),
+            )
+            // Body: empty state / markdown preview / editor.
+            .child(if is_empty {
+                self.render_empty_state(pal, recent_items, cx).into_any_element()
+            } else if self.md_preview {
+                self.render_markdown(pal, cx).into_any_element()
+            } else {
+                self.render_editor(pal, rows, frac, thumb_top, thumb_h, entity.clone(), cx)
+                    .into_any_element()
+            })
             // Status bar.
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(24.))
-                    .px(px(12.))
-                    .bg(rgb(0xF6F6F6))
-                    .border_t_1()
-                    .border_color(rgb(0xE5E5E5))
-                    .font_family("Segoe UI")
-                    .text_size(px(12.))
-                    .text_color(rgb(0x6E6E73))
+                div().flex().flex_row().items_center().h(px(24.)).px(px(12.))
+                    .bg(rgb(pal.chrome)).border_t_1().border_color(rgb(pal.border))
+                    .font_family("Segoe UI").text_size(px(12.)).text_color(rgb(pal.secondary))
                     .child(if self.marked.is_some() {
                         "输入法组字中…".to_string()
+                    } else if self.md_preview {
+                        "👁 Markdown 预览 · Ctrl+Shift+V 回编辑".to_string()
                     } else if dirty {
                         "● 未保存".to_string()
                     } else {
                         self.status_msg.clone()
                     })
+                    .when(self.tail, |d| d.child(
+                        div().ml(px(12.)).text_color(rgb(pal.accent))
+                            .child(if self.tail_paused { "尾随（已暂停）" } else { "尾随中" }),
+                    ))
                     .child(div().ml_auto().child(format!(
                         "第 {} 行，第 {} 列 · 共 {} 行    {}",
-                        self.head.0 + 1,
-                        self.head.1 + 1,
-                        total,
-                        encoding
+                        self.head.0 + 1, self.head.1 + 1, total, encoding
                     ))),
             )
+            // Modals.
+            .when(self.confirm_close.is_some(), |d| d.child(self.render_confirm_close(pal, cx)))
+            .when(self.about_open, |d| d.child(self.render_about(pal, cx)))
+            .when(self.keybind_open, |d| d.child(self.render_keybindings(pal, cx)))
+            .when(self.update_open, |d| d.child(self.render_update(pal, cx)))
     }
 }
 
 fn main() {
     install_panic_hook();
     log_line("txtlens-gpui started");
-    let initial_path = std::env::args().nth(1).map(PathBuf::from);
+    let initial_paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     application().run(move |cx: &mut App| {
+        // Fixed keys only; customizable actions go through on_key_down +
+        // the keybindings table so user rebinding takes effect.
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, None),
             KeyBinding::new("delete", Delete, None),
@@ -1269,28 +3517,25 @@ fn main() {
             KeyBinding::new("pagedown", PageDown, None),
             KeyBinding::new("home", LineHome, None),
             KeyBinding::new("end", LineEnd, None),
-            KeyBinding::new("ctrl-home", DocHome, None),
-            KeyBinding::new("ctrl-end", DocEnd, None),
-            KeyBinding::new("cmd-home", DocHome, None),
-            KeyBinding::new("cmd-end", DocEnd, None),
+            KeyBinding::new("shift-left", SelectLeft, None),
+            KeyBinding::new("shift-right", SelectRight, None),
+            KeyBinding::new("shift-up", SelectUp, None),
+            KeyBinding::new("shift-down", SelectDown, None),
+            KeyBinding::new("shift-home", SelectHome, None),
+            KeyBinding::new("shift-end", SelectEnd, None),
+            KeyBinding::new("shift-pageup", SelectPageUp, None),
+            KeyBinding::new("shift-pagedown", SelectPageDown, None),
             KeyBinding::new("enter", Enter, None),
-            KeyBinding::new("ctrl-s", Save, None),
-            KeyBinding::new("cmd-s", Save, None),
-            KeyBinding::new("ctrl-o", Open, None),
-            KeyBinding::new("cmd-o", Open, None),
-            KeyBinding::new("ctrl-f", Find, None),
-            KeyBinding::new("cmd-f", Find, None),
             KeyBinding::new("ctrl-g", FindNext, None),
             KeyBinding::new("shift-ctrl-g", FindPrev, None),
             KeyBinding::new("shift-enter", FindPrev, None),
             KeyBinding::new("escape", Escape, None),
-            KeyBinding::new("ctrl-z", Undo, None),
-            KeyBinding::new("cmd-z", Undo, None),
-            KeyBinding::new("ctrl-y", Redo, None),
-            KeyBinding::new("shift-ctrl-z", Redo, None),
-            KeyBinding::new("shift-cmd-z", Redo, None),
-            KeyBinding::new("ctrl-a", SelectAll, None),
-            KeyBinding::new("cmd-a", SelectAll, None),
+            KeyBinding::new("ctrl-c", Copy, None),
+            KeyBinding::new("cmd-c", Copy, None),
+            KeyBinding::new("ctrl-x", Cut, None),
+            KeyBinding::new("cmd-x", Cut, None),
+            KeyBinding::new("ctrl-v", Paste, None),
+            KeyBinding::new("cmd-v", Paste, None),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
@@ -1305,7 +3550,13 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| {
+            move |window, cx| {
+                let settings = prefs::load_settings();
+                let system_dark = matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                let dark = settings.dark.unwrap_or(system_dark);
                 cx.new(|cx| {
                     let mut editor = Editor {
                         focus_handle: cx.focus_handle(),
@@ -1318,28 +3569,79 @@ fn main() {
                         anchor: (0, 0),
                         head: (0, 0),
                         goal_col: 0,
-                        selecting: false,
-                        scrollbar_drag: None,
+                        drag_mode: DragMode::None,
+                        scrollbar_grab: 0.0,
                         marked: None,
                         caret_visible: true,
-                        char_w: FONT_SIZE * 0.55,
+                        char_w: DEFAULT_FONT_SIZE * 0.55,
                         find_open: false,
                         find_query: String::new(),
                         find_hits: Vec::new(),
                         find_current: 0,
                         caret_bounds: Rc::new(Cell::new(Bounds::default())),
                         dialog_open: false,
+                        tabs: vec![TabState::empty()],
+                        active: 0,
+                        untitled: None,
+                        untitled_counter: 0,
+                        settings,
+                        dark,
+                        recent: prefs::load_recent(),
+                        menu_open: None,
+                        confirm_close: None,
+                        replace_open: false,
+                        replace_query: String::new(),
+                        find_focus_replace: false,
+                        md_preview: false,
+                        md_blocks: Vec::new(),
+                        md_scroll: 0.0,
+                        tail: false,
+                        tail_paused: false,
+                        tail_stamp: None,
+                        scroll_x: 0.0,
+                        update_ui: UpdateUi::Idle,
+                        update_open: false,
+                        about_open: false,
+                        keybind_open: false,
+                        keybind_search: String::new(),
+                        recording: None,
+                        keybind_msg: String::new(),
                     };
-                    if let Some(path) = initial_path.clone() {
-                        match Document::open(&path) {
+                    for path in &initial_paths {
+                        // open_in_tab needs Context; do the first inline,
+                        // rest via a deferred spawn below is overkill:
+                        // open sequentially reusing tab logic manually.
+                        match Document::open(path) {
                             Ok(doc) => {
-                                editor.doc = Some(doc);
-                                editor.path = Some(path);
+                                editor.record_recent(path.clone());
+                                let md = Editor::is_markdown_path(path);
+                                if editor.doc.is_none() && editor.untitled.is_none() {
+                                    editor.doc = Some(doc);
+                                    editor.path = Some(path.clone());
+                                    editor.md_preview = md;
+                                    if md {
+                                        editor.rebuild_md();
+                                    }
+                                } else {
+                                    let cur = editor.take_active();
+                                    editor.tabs[editor.active] = cur;
+                                    let mut t = TabState::empty();
+                                    t.doc = Some(doc);
+                                    t.path = Some(path.clone());
+                                    t.md_preview = md;
+                                    editor.tabs.push(t);
+                                    editor.active = editor.tabs.len() - 1;
+                                    let t = std::mem::replace(
+                                        &mut editor.tabs[editor.active],
+                                        TabState::empty(),
+                                    );
+                                    editor.load_tab(t);
+                                }
                             }
                             Err(e) => editor.status_msg = format!("打开失败：{e}"),
                         }
                     }
-                    // Caret blink.
+                    // Caret blink (only repaints; ~2fps, negligible CPU).
                     cx.spawn(async move |this, cx| loop {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(530))
@@ -1350,6 +3652,51 @@ fn main() {
                         });
                     })
                     .detach();
+                    // Log tail poll.
+                    cx.spawn(async move |this, cx| loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                        let _ = this.update(cx, |this: &mut Editor, cx| this.tail_tick(cx));
+                    })
+                    .detach();
+                    // Daily auto update check (silent unless new version).
+                    let state = update::load_state();
+                    if update::should_auto_check(&state, update::now_unix()) {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let result = update::fetch_manifest(&update::manifest_url());
+                            let mut state = update::load_state();
+                            state.last_check_unix = Some(update::now_unix());
+                            let _ = update::save_state(&state);
+                            let _ = tx.send(result);
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let result = loop {
+                                match rx.try_recv() {
+                                    Ok(r) => break r,
+                                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                        cx.background_executor()
+                                            .timer(std::time::Duration::from_millis(200))
+                                            .await;
+                                    }
+                                    Err(_) => break Err("check thread exited".to_string()),
+                                }
+                            };
+                            if let Ok(m) = result {
+                                let state = update::load_state();
+                                if update::should_prompt(&m, update::CURRENT_VERSION, &state, false)
+                                {
+                                    let _ = this.update(cx, |this: &mut Editor, cx| {
+                                        this.update_ui = UpdateUi::Available(m);
+                                        this.update_open = true;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    }
                     editor
                 })
             },
@@ -1364,4 +3711,26 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_drag_mode, DragMode};
+
+    #[test]
+    fn scrollbar_press_never_selects() {
+        let m = next_drag_mode(DragMode::None, true, false, false);
+        assert_eq!(m, DragMode::Scrollbar);
+        // Moving over text mid-drag keeps Scrollbar until release.
+        assert_eq!(next_drag_mode(m, false, true, false), DragMode::Scrollbar);
+        assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+    }
+
+    #[test]
+    fn text_press_never_scrolls() {
+        let m = next_drag_mode(DragMode::None, false, true, false);
+        assert_eq!(m, DragMode::Select);
+        assert_eq!(next_drag_mode(m, true, false, false), DragMode::Select);
+        assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+    }
 }

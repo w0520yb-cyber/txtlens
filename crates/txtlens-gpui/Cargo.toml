@@ -7,7 +7,12 @@ description = "TxtLens GPUI shell (migration phase 1, parallel to the egui app)"
 
 [dependencies]
 txtlens-core = { path = "../txtlens-core" }
-gpui = "0.3.0"
+gpui = { version = "0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = "0.3.0"
 rfd = "0.15"
 anyhow = "1"
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+
+[build-dependencies]
+winresource = "0.1"
