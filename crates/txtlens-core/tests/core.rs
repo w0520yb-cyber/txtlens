@@ -24,6 +24,8 @@ fn empty_file() {
     assert_eq!(doc.line_count(), 0);
     assert_eq!(doc.line_text(0), None);
     assert!(doc.search("x", 10).is_empty());
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -37,6 +39,8 @@ fn crlf_and_no_trailing_newline() {
     assert_eq!(doc.line_text(1).as_deref(), Some("beta"));
     assert_eq!(doc.line_text(2).as_deref(), Some("gamma"));
     assert_eq!(doc.line_text(3), None);
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -46,6 +50,8 @@ fn trailing_newline_does_not_add_line() {
     let doc = Document::open(&path).unwrap();
     assert_eq!(doc.line_count(), 2);
     assert_eq!(doc.line_text(1).as_deref(), Some("第二行"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -66,6 +72,8 @@ fn gbk_chinese_decodes_as_gb18030() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].line, 0);
     bytes.clear();
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -82,6 +90,8 @@ fn utf16le_bom() {
     assert_eq!(doc.line_count(), 2);
     assert_eq!(doc.line_text(0).as_deref(), Some("你好"));
     assert_eq!(doc.line_text(1).as_deref(), Some("world"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -102,6 +112,8 @@ fn search_hits_and_limit() {
     assert_eq!(doc.search("ERROR", 2).len(), 2);
     assert!(doc.search("", 10).is_empty());
     assert!(doc.search("ERROR", 0).is_empty());
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -122,6 +134,8 @@ fn edit_insert_delete_save_as_keeps_original() {
     assert_eq!(fs::read(&out).unwrap(), b"hello big world\nline\n");
     // original untouched
     assert_eq!(fs::read(&path).unwrap(), b"hello world\nsecond line\n");
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
     fs::remove_file(out).unwrap();
 }
@@ -140,6 +154,8 @@ fn edit_gbk_save_keeps_encoding() {
         fs::read(&out).unwrap(),
         vec![0xD6, 0xD0, 0xCE, 0xC4, 0xC8, 0xD5, 0xD6, 0xBE, b'\n']
     );
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
     fs::remove_file(out).unwrap();
 }
@@ -155,6 +171,8 @@ fn edit_out_of_bounds_errors() {
     // append at end is allowed
     doc.insert(3, "d").unwrap();
     assert_eq!(doc.line_text(0).as_deref(), Some("abcd"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -167,5 +185,7 @@ fn search_after_edit() {
     assert_eq!(hits.len(), 1);
     assert_eq!((hits[0].line, hits[0].byte_offset), (0, 0));
     assert_eq!(doc.line_count(), 3);
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }

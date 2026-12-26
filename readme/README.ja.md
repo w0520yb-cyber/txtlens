@@ -107,11 +107,11 @@ python3 scripts/bench.py samples/big.log
 
 ## スクリーンショット
 
-<!-- TODO: 実際のスクリーンショットを追加（巨大ログのメインウィンドウ、Markdown プレビュー、ダークモード） -->
+![TxtLens — huge log with find popup](../docs/assets/screenshot-log.png)
 
-<p align="center">
-  <img src="../packaging/windows/txtlens-icon-1024.png" width="96" alt="TxtLens">
-</p>
+![TxtLens — Markdown preview](../docs/assets/screenshot-markdown.png)
+
+![TxtLens — empty state](../docs/assets/screenshot-empty.png)
 
 ## キーボードショートカット
 

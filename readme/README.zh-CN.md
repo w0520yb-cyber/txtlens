@@ -105,11 +105,11 @@ python3 scripts/bench.py samples/big.log
 
 ## 截图
 
-<!-- TODO: 补真实截图（大日志主窗口、Markdown 预览、深色模式） -->
+![TxtLens — huge log with find popup](../docs/assets/screenshot-log.png)
 
-<p align="center">
-  <img src="../packaging/windows/txtlens-icon-1024.png" width="96" alt="TxtLens">
-</p>
+![TxtLens — Markdown preview](../docs/assets/screenshot-markdown.png)
+
+![TxtLens — empty state](../docs/assets/screenshot-empty.png)
 
 ## 快捷键
 

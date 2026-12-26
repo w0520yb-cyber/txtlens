@@ -101,11 +101,11 @@ python3 scripts/bench.py samples/big.log
 
 ## 스크린샷
 
-<!-- TODO: 실제 스크린샷 추가 (거대한 로그 메인 창, Markdown 미리보기, 다크 모드) -->
+![TxtLens — huge log with find popup](../docs/assets/screenshot-log.png)
 
-<p align="center">
-  <img src="../packaging/windows/txtlens-icon-1024.png" width="96" alt="TxtLens">
-</p>
+![TxtLens — Markdown preview](../docs/assets/screenshot-markdown.png)
+
+![TxtLens — empty state](../docs/assets/screenshot-empty.png)
 
 ## 키보드 단축키
 

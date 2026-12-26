@@ -48,6 +48,8 @@ fn save_in_place_and_continue_editing() {
     assert_eq!(fs::read(&path).unwrap(), b"big world\nsecond\n");
     assert_eq!(doc.line_count(), 2);
     assert_eq!(dir_entries(&dir), vec!["note.txt".to_string()]);
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -67,6 +69,8 @@ fn save_empty_and_delete_all() {
     assert_eq!(fs::read(&path).unwrap(), b"");
     assert_eq!(doc.line_count(), 0);
     assert!(!doc.is_dirty());
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -84,9 +88,14 @@ fn save_gbk_keeps_encoding() {
     );
     assert_eq!(doc.encoding_name(), "GB18030");
     assert_eq!(doc.line_text(0).as_deref(), Some("中文日志"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
+// Windows 不能删除/替换仍被 mmap 的文件，无法用「文件被换成目录」
+// 模拟 rename 失败；该失败路径在 Unix 上覆盖。
+#[cfg(not(windows))]
 #[test]
 fn save_failure_keeps_document_and_cleans_temp() {
     let dir = temp_dir();
@@ -104,6 +113,8 @@ fn save_failure_keeps_document_and_cleans_temp() {
     assert_eq!(doc.line_text(0).as_deref(), Some("edited original"));
     // Only the directory remains; no temp file leaked.
     assert_eq!(dir_entries(&dir), vec!["note.txt".to_string()]);
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -134,6 +145,8 @@ fn undo_redo_round_trip() {
     assert_eq!(doc.line_text(0).as_deref(), Some("big world"));
     assert!(!doc.can_redo());
     assert!(!doc.redo());
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -149,6 +162,8 @@ fn new_edit_clears_redo() {
     assert!(!doc.can_redo());
     assert!(!doc.redo());
     assert_eq!(doc.line_text(0).as_deref(), Some("abcX"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -180,6 +195,8 @@ fn dirty_tracks_save_point() {
     doc.insert(4, "Z").unwrap();
     assert!(doc.is_dirty());
     assert_eq!(doc.line_text(0).as_deref(), Some("abcdZ"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -213,5 +230,7 @@ fn sparse_index_line_access_and_search() {
     assert_eq!(doc.line_text(5000).as_deref(), Some("line 4999"));
     assert!(doc.undo());
     assert_eq!(doc.line_text(1024).as_deref(), Some("line 1024"));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_dir_all(dir).unwrap();
 }

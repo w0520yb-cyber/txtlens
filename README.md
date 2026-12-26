@@ -116,11 +116,11 @@ Chinese lines, extra-long lines); `bench.py` times the CLI `info` and
 
 ## Screenshots
 
-<!-- TODO: add real screenshots (main window with a huge log, Markdown preview, dark mode) -->
+![TxtLens — huge log with find popup](docs/assets/screenshot-log.png)
 
-<p align="center">
-  <img src="packaging/windows/txtlens-icon-1024.png" width="96" alt="TxtLens">
-</p>
+![TxtLens — Markdown preview](docs/assets/screenshot-markdown.png)
+
+![TxtLens — empty state](docs/assets/screenshot-empty.png)
 
 ## Keyboard shortcuts
 

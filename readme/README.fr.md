@@ -112,11 +112,11 @@ commandes CLI `info` et `search`.
 
 ## Captures d'écran
 
-<!-- TODO : ajouter de vraies captures (fenêtre principale avec un énorme journal, aperçu Markdown, mode sombre) -->
+![TxtLens — huge log with find popup](../docs/assets/screenshot-log.png)
 
-<p align="center">
-  <img src="../packaging/windows/txtlens-icon-1024.png" width="96" alt="TxtLens">
-</p>
+![TxtLens — Markdown preview](../docs/assets/screenshot-markdown.png)
+
+![TxtLens — empty state](../docs/assets/screenshot-empty.png)
 
 ## Raccourcis clavier
 

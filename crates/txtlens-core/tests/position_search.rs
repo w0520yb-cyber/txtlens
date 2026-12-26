@@ -39,6 +39,8 @@ fn byte_offset_utf8_and_clamp() {
     assert_eq!(doc.line_col_of_offset(13), (0, 4));
     // Past EOF clamps to the end of the last line.
     assert_eq!(doc.line_col_of_offset(9999), (1, 4));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -62,6 +64,8 @@ fn byte_offset_gbk_roundtrip() {
     assert_eq!(doc.line_col_of_offset(5), (0, 2));
     assert_eq!(doc.line_col_of_offset(9), (1, 0));
     assert_eq!(doc.line_col_of_offset(16), (1, 4));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -87,6 +91,8 @@ fn byte_offset_utf16le_bom_roundtrip() {
     assert_eq!(doc.line_col_of_offset(4), (0, 1));
     assert_eq!(doc.line_col_of_offset(8), (1, 0));
     assert_eq!(doc.line_col_of_offset(12), (1, 2));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -100,6 +106,8 @@ fn byte_offset_utf8_bom_and_empty_doc() {
     assert_eq!(doc.byte_offset(0, 1), Some(6));
     assert_eq!(doc.line_col_of_offset(0), (0, 0));
     assert_eq!(doc.line_col_of_offset(3), (0, 0));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 
     let path = temp_file(b"");
@@ -107,6 +115,8 @@ fn byte_offset_utf8_bom_and_empty_doc() {
     assert_eq!(doc.byte_offset(0, 0), None);
     assert_eq!(doc.line_col_of_offset(0), (0, 0));
     assert_eq!(doc.line_col_of_offset(100), (0, 0));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -119,6 +129,8 @@ fn byte_offset_reflects_edits() {
     assert_eq!(doc.byte_offset(0, 1), Some(3));
     assert_eq!(doc.byte_offset(1, 0), Some(13));
     assert_eq!(doc.line_col_of_offset(13), (1, 0));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -158,6 +170,8 @@ fn search_cancellable_matches_search_and_reports_progress() {
     assert_eq!(log.last(), Some(&100));
     assert!(log.windows(2).all(|w| w[0] <= w[1]), "progress: {log:?}");
     assert!(log.iter().all(|&p| p <= 100));
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }
 
@@ -178,5 +192,7 @@ fn search_cancellable_returns_none_when_cancelled() {
         }
     });
     assert_eq!(result, None);
+    // Windows 不能删除仍被 mmap 的文件，先释放 Document。
+    drop(doc);
     fs::remove_file(path).unwrap();
 }

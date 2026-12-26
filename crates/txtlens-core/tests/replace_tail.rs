@@ -121,24 +121,29 @@ fn refresh_appended_after_trailing_newline_and_many_lines() {
 fn refresh_truncate_and_rotate_reload_dirty_untouched() {
     let path = temp("tail-rotate.log", b"aaaa\nbbbb\ncccc\n");
     let mut doc = Document::open(&path).unwrap();
-    // 截断 -> 重载。
-    std::fs::write(&path, b"only\n").unwrap();
-    assert_eq!(
-        doc.refresh_from_disk(false).unwrap(),
-        RefreshOutcome::Reloaded
-    );
-    assert_eq!(doc.line_count(), 1);
-    assert_eq!(doc.line_text(0).unwrap(), "only");
-    // 轮转成更大的不同文件：尾样本不一致 -> 重载而非误追加。
-    std::fs::write(&path, b"completely different and longer content\nsecond\n").unwrap();
-    assert_eq!(
-        doc.refresh_from_disk(false).unwrap(),
-        RefreshOutcome::Reloaded
-    );
-    assert_eq!(
-        doc.line_text(0).unwrap(),
-        "completely different and longer content"
-    );
+    // Windows 不能截断仍被 mmap 的文件，截断/轮转重载只在 Unix 模拟；
+    // 下面的 dirty 不覆盖在所有平台都测。
+    #[cfg(not(windows))]
+    {
+        // 截断 -> 重载。
+        std::fs::write(&path, b"only\n").unwrap();
+        assert_eq!(
+            doc.refresh_from_disk(false).unwrap(),
+            RefreshOutcome::Reloaded
+        );
+        assert_eq!(doc.line_count(), 1);
+        assert_eq!(doc.line_text(0).unwrap(), "only");
+        // 轮转成更大的不同文件：尾样本不一致 -> 重载而非误追加。
+        std::fs::write(&path, b"completely different and longer content\nsecond\n").unwrap();
+        assert_eq!(
+            doc.refresh_from_disk(false).unwrap(),
+            RefreshOutcome::Reloaded
+        );
+        assert_eq!(
+            doc.line_text(0).unwrap(),
+            "completely different and longer content"
+        );
+    }
     // dirty 时绝不覆盖。
     doc.insert(doc.byte_len(), "EDIT").unwrap();
     append(&path, b"more\n");

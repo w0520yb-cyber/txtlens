@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable + clippy + rustfmt)
         uses: dtolnay/rust-toolchain@stable
@@ -48,6 +48,19 @@ jobs:
             libegl1-mesa-dev \
             libgl1-mesa-dev \
             libssl-dev
+
+      # GPUI 的 D3D11 着色器构建需要 Windows SDK 的 fxc.exe；与
+      # release.yml 一样显式定位并写入 GPUI_FXC_PATH，不依赖构建脚本
+      # 自行搜索 SDK（搜索失败时 build script 直接 panic）。
+      - name: Locate fxc.exe (Windows SDK, for GPUI shaders)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw "fxc.exe not found in Windows SDK; GPUI build needs it (or set GPUI_FXC_PATH)" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "GPUI_FXC_PATH=$($fxc.FullName)"
 
       - name: Format check
         run: cargo fmt --all -- --check

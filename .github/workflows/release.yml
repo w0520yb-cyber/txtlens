@@ -30,7 +30,7 @@ jobs:
             label: linux-x64
             archive_ext: tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -158,7 +158,7 @@ jobs:
           tar -czf "dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.tar.gz" -C dist TxtLens
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}
           path: |
