@@ -1,1 +1,1 @@
-{"version": "0.4.0", "notes": "0.4.0 GPUI 正式版：渲染引擎从 egui 切换到 GPUI，Windows 走原生 DirectWrite、macOS 走 CoreText，文字与记事本同等锐利，告别发虚发粗；功能与 0.3.0 对齐（多标签、Markdown 预览、SQL 高亮、查找替换、日志尾随、最近文件、自定义快捷键、检查更新）；内存优化：系统字体不常驻、release strip+LTO，exe 约 13.5MB，启动工作集约 44MB；修复 Ctrl+O 崩溃、滚动误选、菜单下拉被遮挡、Esc 取消录制。", "download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.0.exe", "published_at": "2026-12-25"}
+{"download_url":"https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.1.exe","notes":"0.4.1 修复控制台黑窗：打开软件不再同时弹出黑色控制台窗口，只剩 TxtLens 主窗口。","published_at":"2026-12-25","version":"0.4.1"}

@@ -1,6 +1,6 @@
 [package]
 name = "txtlens-app"
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 description = "TxtLens legacy egui/eframe GUI (superseded by txtlens-gpui on Windows since 0.4.0; kept for macOS/Linux until GPUI is verified there)"

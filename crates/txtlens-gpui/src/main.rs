@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! TxtLens GPUI app — migration phase 2 (feature parity with egui app).
 //!
 //! Self-drawn virtual scrolling with an f64 scroll offset (avoids the

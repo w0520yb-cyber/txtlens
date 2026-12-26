@@ -5,6 +5,10 @@
 把安装包与 `latest.json`（`notes` 取本文件对应版本条目）上传服务器，
 用户端启动时自动提醒更新。
 
+## 0.4.1 — 2026-12-25
+
+- **修复控制台黑窗**：GPUI 版 exe 补 `windows_subsystem = "windows"`（release 构建），打开软件不再同时弹出一个黑色控制台窗口，只剩 TxtLens 主窗口。
+
 ## 0.4.0 — 2026-12-25
 
 - **GPUI 渲染引擎切换（正式版）**：Windows 安装包改用 `txtlens-gpui` 构建产物（安装后仍名为 `TxtLens.exe`，图标/右键打开方式/卸载注册不变）。GPUI 在 Windows 走原生 DirectWrite、macOS 走 CoreText（与记事本同一字体引擎），文字锐利度与记事本一致，解决 egui 版灰度抗锯齿导致的发虚、发粗；中文 IME 组字候选框跟随光标。

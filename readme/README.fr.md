@@ -30,7 +30,7 @@
 
 | Plateforme | Téléchargement |
 |---|---|
-| **Windows** (installeur par utilisateur, sans droits administrateur) | **[TxtLens-Setup-0.4.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.0.exe)** |
+| **Windows** (installeur par utilisateur, sans droits administrateur) | **[TxtLens-Setup-0.4.1.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.1.exe)** |
 | Toutes plateformes / autres versions | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > L'installeur Windows n'est pas encore signé, SmartScreen peut donc avertir
