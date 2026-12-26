@@ -30,7 +30,7 @@
 
 | 플랫폼 | 다운로드 |
 |---|---|
-| **Windows** (설치 프로그램, 사용자 단위, 관리자 권한 불필요) | **[TxtLens-Setup-0.5.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.0.exe)** |
+| **Windows** (설치 프로그램, 사용자 단위, 관리자 권한 불필요) | **[TxtLens-Setup-0.5.1.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.1.exe)** |
 | 모든 플랫폼 / 다른 버전 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows 설치 프로그램은 아직 코드 서명이 없어 첫 실행 시 SmartScreen

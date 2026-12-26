@@ -129,6 +129,65 @@ fn escape_outcome(
     }
 }
 
+/// Markdown view mode per tab (IDEA-style 编辑/分屏/预览 switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MdMode {
+    #[default]
+    Edit,
+    Split,
+    Preview,
+}
+
+impl MdMode {
+    fn shows_editor(self) -> bool {
+        matches!(self, MdMode::Edit | MdMode::Split)
+    }
+    fn shows_preview(self) -> bool {
+        matches!(self, MdMode::Split | MdMode::Preview)
+    }
+    /// Ctrl+Shift+V cycles 编辑 → 分屏 → 预览 → 编辑.
+    fn cycle(self) -> Self {
+        match self {
+            MdMode::Edit => MdMode::Split,
+            MdMode::Split => MdMode::Preview,
+            MdMode::Preview => MdMode::Edit,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            MdMode::Edit => "编辑",
+            MdMode::Split => "分屏",
+            MdMode::Preview => "预览",
+        }
+    }
+    /// .md files open in preview (existing behavior), others in edit.
+    fn from_is_markdown(is_md: bool) -> Self {
+        if is_md {
+            MdMode::Preview
+        } else {
+            MdMode::Edit
+        }
+    }
+    /// Mode buttons show only for Markdown files.
+    fn buttons_visible(path: Option<&std::path::Path>) -> bool {
+        path.is_some_and(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+        })
+    }
+    /// Large-file guard (egui parity): preview/split only for
+    /// <=5MB / <=200k lines; otherwise fall back to Edit.
+    /// Returns (effective mode, was_blocked).
+    fn resolve(requested: MdMode, byte_len: usize, line_count: usize) -> (MdMode, bool) {
+        if requested.shows_preview() && (byte_len > 5_000_000 || line_count > 200_000) {
+            (MdMode::Edit, true)
+        } else {
+            (requested, false)
+        }
+    }
+}
+
 actions!(
     txtlens,
     [
@@ -294,7 +353,7 @@ struct TabState {
     find_query: String,
     find_hits: Vec<SearchHit>,
     find_current: usize,
-    md_preview: bool,
+    md_mode: MdMode,
     tail: bool,
     tail_paused: bool,
     tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
@@ -313,7 +372,7 @@ impl TabState {
             find_query: String::new(),
             find_hits: Vec::new(),
             find_current: 0,
-            md_preview: false,
+            md_mode: MdMode::Edit,
             tail: false,
             tail_paused: false,
             tail_stamp: None,
@@ -390,7 +449,7 @@ struct Editor {
     replace_open: bool,
     replace_query: String,
     find_focus_replace: bool,
-    md_preview: bool,
+    md_mode: MdMode,
     md_blocks: Vec<markdown::Block>,
     md_scroll: f64,
     tail: bool,
@@ -479,7 +538,7 @@ impl Editor {
             find_query: std::mem::take(&mut self.find_query),
             find_hits: std::mem::take(&mut self.find_hits),
             find_current: self.find_current,
-            md_preview: self.md_preview,
+            md_mode: self.md_mode,
             tail: self.tail,
             tail_paused: self.tail_paused,
             tail_stamp: self.tail_stamp.take(),
@@ -497,12 +556,12 @@ impl Editor {
         self.find_query = t.find_query;
         self.find_hits = t.find_hits;
         self.find_current = t.find_current;
-        self.md_preview = t.md_preview;
+        self.md_mode = t.md_mode;
         self.tail = t.tail;
         self.tail_paused = t.tail_paused;
         self.tail_stamp = t.tail_stamp;
         self.marked = None;
-        if self.md_preview {
+        if self.md_mode.shows_preview() {
             self.rebuild_md();
         }
     }
@@ -576,7 +635,7 @@ impl Editor {
                     self.anchor = (0, 0);
                     self.head = (0, 0);
                     self.find_hits.clear();
-                    self.md_preview = md;
+                    self.md_mode = MdMode::from_is_markdown(md);
                     if md {
                         self.rebuild_md();
                     }
@@ -586,7 +645,7 @@ impl Editor {
                     let mut t = TabState::empty();
                     t.doc = Some(doc);
                     t.path = Some(path);
-                    t.md_preview = md;
+                    t.md_mode = MdMode::from_is_markdown(md);
                     self.tabs.push(t);
                     self.active = self.tabs.len() - 1;
                     let t = std::mem::replace(&mut self.tabs[self.active], TabState::empty());
@@ -624,7 +683,7 @@ impl Editor {
             let t = std::mem::replace(&mut self.tabs[self.active], TabState::empty());
             self.load_tab(t);
         }
-        self.md_preview = false;
+        self.md_mode = MdMode::Edit;
         cx.notify();
     }
     /// Index of the first tab with unsaved changes, if any. The active
@@ -678,7 +737,7 @@ impl Editor {
             self.anchor = (0, 0);
             self.head = (0, 0);
             self.find_hits.clear();
-            self.md_preview = false;
+            self.md_mode = MdMode::Edit;
             self.tail = false;
             self.tabs[0] = TabState::empty();
             self.active = 0;
@@ -711,7 +770,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|d| d.byte_len() <= 5_000_000 && d.line_count() <= 200_000);
         if !ok {
-            self.md_preview = false;
+            self.md_mode = MdMode::Edit;
             self.status_msg = "文件过大，Markdown 预览已关闭".into();
             self.md_blocks.clear();
             return;
@@ -843,6 +902,7 @@ impl Editor {
             self.ensure_visible(pos.0);
         }
         self.caret_visible = true;
+        self.refresh_md_if_split();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -876,7 +936,7 @@ impl Editor {
             }
             return;
         }
-        if self.md_preview {
+        if self.md_mode == MdMode::Preview {
             return;
         }
         if self.delete_selection() {
@@ -894,6 +954,7 @@ impl Editor {
             self.delete_selection();
         }
         self.caret_visible = true;
+        self.refresh_md_if_split();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -903,7 +964,7 @@ impl Editor {
             || self.about_open
             || self.update_open
             || self.confirm_close.is_some()
-            || self.md_preview
+            || self.md_mode == MdMode::Preview
         {
             return;
         }
@@ -919,6 +980,7 @@ impl Editor {
             self.anchor = (line + 1, 0);
             self.delete_selection();
         }
+        self.refresh_md_if_split();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1003,7 +1065,7 @@ impl Editor {
             || self.about_open
             || self.update_open
             || self.confirm_close.is_some()
-            || self.md_preview
+            || self.md_mode == MdMode::Preview
         {
             return;
         }
@@ -1119,6 +1181,7 @@ impl Editor {
             doc.undo();
         }
         self.clamp_caret();
+        self.refresh_md_if_split();
         cx.notify();
     }
 
@@ -1127,6 +1190,7 @@ impl Editor {
             doc.redo();
         }
         self.clamp_caret();
+        self.refresh_md_if_split();
         cx.notify();
     }
 
@@ -1157,7 +1221,7 @@ impl Editor {
             self.keybind_open,
             self.about_open || self.update_open || self.confirm_close.is_some(),
             self.menu_open.is_some(),
-            self.md_preview,
+            self.md_mode == MdMode::Preview,
             self.find_open,
         ) {
             EscapeOutcome::CancelRecording => {
@@ -1183,7 +1247,7 @@ impl Editor {
                 cx.notify();
             }
             EscapeOutcome::ExitPreview => {
-                self.md_preview = false;
+                self.md_mode = MdMode::Edit;
                 cx.notify();
             }
             EscapeOutcome::CloseFind => {
@@ -1261,8 +1325,7 @@ impl Editor {
                         self.path = Some(path.clone());
                         self.untitled = None;
                         self.record_recent(path.clone());
-                        if Self::is_markdown_path(&path) {
-                            self.md_preview = true;
+                        if Self::is_markdown_path(&path) && self.md_mode.shows_preview() {
                             self.rebuild_md();
                         }
                         self.status_msg = match encoding {
@@ -1378,6 +1441,7 @@ impl Editor {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.delete_selection();
+            self.refresh_md_if_split();
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
@@ -1394,7 +1458,7 @@ impl Editor {
                         self.run_find(cx);
                     }
                     cx.notify();
-                } else if !self.md_preview {
+                } else if self.md_mode.shows_editor() {
                     self.insert_text(&text, window, cx);
                 }
             }
@@ -1426,20 +1490,89 @@ impl Editor {
         cx.notify();
     }
     fn toggle_markdown(&mut self, _: &ToggleMarkdown, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_md_mode(self.md_mode.cycle(), cx);
+    }
+    /// Switch Markdown view mode (buttons / Ctrl+Shift+V cycle).
+    /// Large files fall back to Edit with a status hint.
+    fn set_md_mode(&mut self, mode: MdMode, cx: &mut Context<Self>) {
         let is_md = self
             .path
             .as_ref()
             .is_some_and(|p| Self::is_markdown_path(p));
-        if !is_md && !self.md_preview {
+        if !is_md && mode.shows_preview() {
             self.status_msg = "仅 Markdown 文件可预览".into();
             cx.notify();
             return;
         }
-        self.md_preview = !self.md_preview;
-        if self.md_preview {
+        let (byte_len, lines) = self
+            .doc
+            .as_ref()
+            .map_or((0, 0), |d| (d.byte_len(), d.line_count()));
+        let (effective, blocked) = MdMode::resolve(mode, byte_len, lines);
+        self.md_mode = effective;
+        if blocked {
+            self.md_blocks.clear();
+            self.status_msg = "文件过大，Markdown 预览已关闭".into();
+        } else if effective.shows_preview() {
             self.rebuild_md();
+            self.sync_md_scroll_from_editor();
         }
         cx.notify();
+    }
+    /// In split mode the preview follows edits live.
+    fn refresh_md_if_split(&mut self) {
+        if self.md_mode == MdMode::Split {
+            self.rebuild_md();
+        }
+    }
+    /// Estimated rendered preview height (px) for proportional
+    /// scroll sync; exact heights need layout, so this is approximate.
+    fn md_content_height(&self) -> f64 {
+        let mut h = 48.0;
+        for b in &self.md_blocks {
+            h += match b {
+                markdown::Block::Heading { level, .. } => match level {
+                    1 => 64.0,
+                    2 => 52.0,
+                    3 => 42.0,
+                    _ => 38.0,
+                },
+                markdown::Block::Paragraph(_) => 36.0,
+                markdown::Block::CodeBlock(code) => {
+                    32.0 + code.lines().count().max(1) as f64 * 20.0
+                }
+                markdown::Block::Quote(_) => 44.0,
+                markdown::Block::List { items } => items.len() as f64 * 28.0,
+                markdown::Block::Table { rows, .. } => (rows.len() + 1) as f64 * 36.0 + 20.0,
+                markdown::Block::Rule => 33.0,
+            };
+        }
+        h
+    }
+    fn sync_md_scroll_from_editor(&mut self) {
+        if self.md_mode != MdMode::Split {
+            return;
+        }
+        let max_ed = self.max_scroll();
+        let ratio = if max_ed > 0.0 {
+            self.scroll_y / max_ed
+        } else {
+            0.0
+        };
+        let max_md = (self.md_content_height() - self.viewport_h as f64).max(0.0);
+        self.md_scroll = ratio.clamp(0.0, 1.0) * max_md;
+    }
+    fn sync_editor_scroll_from_md(&mut self) {
+        if self.md_mode != MdMode::Split {
+            return;
+        }
+        let max_md = (self.md_content_height() - self.viewport_h as f64).max(0.0);
+        let ratio = if max_md > 0.0 {
+            self.md_scroll / max_md
+        } else {
+            0.0
+        };
+        self.scroll_y = ratio.clamp(0.0, 1.0) * self.max_scroll();
     }
     fn toggle_tail(&mut self, _: &ToggleTail, _w: &mut Window, cx: &mut Context<Self>) {
         self.tail = !self.tail;
@@ -1537,6 +1670,7 @@ impl Editor {
             }
             self.anchor = start;
             self.head = (start.0, start.1 + replacement.chars().count());
+            self.refresh_md_if_split();
             self.run_find(cx);
         }
         cx.notify();
@@ -1559,6 +1693,7 @@ impl Editor {
             None => {}
         }
         self.clamp_caret();
+        self.refresh_md_if_split();
         self.run_find(cx);
     }
     /// Tail poll tick (called from a 500ms loop): refresh if file changed.
@@ -1967,7 +2102,11 @@ impl EntityInputHandler for Editor {
             }
             return;
         }
-        if self.md_preview || self.keybind_open || self.about_open || self.update_open {
+        if self.md_mode == MdMode::Preview
+            || self.keybind_open
+            || self.about_open
+            || self.update_open
+        {
             return;
         }
         if !new_text.is_empty() {
@@ -2511,6 +2650,7 @@ impl Editor {
                 };
                 this.scroll_y -= dy;
                 this.clamp_scroll();
+                this.sync_md_scroll_from_editor();
                 if this.tail {
                     this.tail_paused = this.scroll_y < this.max_scroll() - 1.0;
                 }
@@ -3203,7 +3343,11 @@ impl Editor {
 
     fn render_markdown(&mut self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let blocks = self.md_blocks.clone();
-        let width = (self.viewport_w - 96.0).clamp(320.0, 1100.0);
+        let width = if self.md_mode == MdMode::Split {
+            (self.viewport_w - 48.0).clamp(260.0, 1100.0)
+        } else {
+            (self.viewport_w - 96.0).clamp(320.0, 1100.0)
+        };
         let inline_div = |inlines: &[markdown::Inline], size: f32, pal: Palette| {
             div()
                 .flex()
@@ -3367,7 +3511,13 @@ impl Editor {
                     ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
                     ScrollDelta::Lines(p) => p.y as f64 * 60.0,
                 };
-                this.md_scroll = (this.md_scroll - dy).max(0.0);
+                let max_md = if this.md_mode == MdMode::Split {
+                    (this.md_content_height() - this.viewport_h as f64).max(0.0)
+                } else {
+                    f64::MAX
+                };
+                this.md_scroll = (this.md_scroll - dy).clamp(0.0, max_md.max(0.0));
+                this.sync_editor_scroll_from_md();
                 cx.notify();
             }))
             .child(
@@ -3387,27 +3537,6 @@ impl Editor {
                             .flex_col()
                             .children(items),
                     ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .right(px(16.))
-                    .px(px(14.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(rgb(pal.accent))
-                    .text_size(px(13.))
-                    .text_color(rgb(0xFFFFFF))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.opacity(0.9))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _e: &MouseDownEvent, window, cx| {
-                            this.toggle_markdown(&ToggleMarkdown, window, cx);
-                        }),
-                    )
-                    .child(format!("✎ 编辑  {}", shortcut_hint("Shift+V"))),
             )
     }
 }
@@ -3643,11 +3772,7 @@ impl Render for Editor {
                 "视图",
                 vec![
                     (
-                        if self.md_preview {
-                            "✓ Markdown 预览".into()
-                        } else {
-                            "Markdown 预览".into()
-                        },
+                        format!("Markdown 视图：{}", self.md_mode.label()),
                         hint(KbAction::ToggleMarkdown),
                         "toggle_md",
                     ),
@@ -3851,13 +3976,42 @@ impl Render for Editor {
                                 this.new_tab(cx);
                             }))
                             .child("+"),
-                    ),
+                    )
+                    .when(MdMode::buttons_visible(self.path.as_deref()), |d| {
+                        d.child(
+                            div().ml_auto().flex().flex_row().items_center()
+                                .p(px(2.)).rounded(px(8.)).bg(rgb(pal.input_bg))
+                                .children([MdMode::Edit, MdMode::Split, MdMode::Preview].into_iter().map(|mode| {
+                                    let selected = self.md_mode == mode;
+                                    div().px(px(10.)).py(px(3.)).rounded(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(if selected { pal.text } else { pal.secondary }))
+                                        .when(selected, |d| d.bg(rgb(pal.card)).shadow_sm())
+                                        .hover(|s| s.text_color(rgb(pal.text)))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
+                                            this.set_md_mode(mode, cx);
+                                        }))
+                                        .child(mode.label())
+                                })),
+                        )
+                    }),
             )
             // Body: empty state / markdown preview / editor.
             .child(if is_empty {
                 self.render_empty_state(pal, recent_items, cx).into_any_element()
-            } else if self.md_preview {
+            } else if self.md_mode == MdMode::Preview {
                 self.render_markdown(pal, cx).into_any_element()
+            } else if self.md_mode == MdMode::Split {
+                div().flex().flex_row().flex_1().overflow_hidden()
+                    .child(div().flex().flex_1().overflow_hidden().child(
+                        self.render_editor(pal, rows, frac, thumb_top, thumb_h, entity.clone(), cx),
+                    ))
+                    .child(div().w(px(1.)).bg(rgb(pal.border)))
+                    .child(div().flex().flex_1().overflow_hidden().child(
+                        self.render_markdown(pal, cx),
+                    ))
+                    .into_any_element()
             } else {
                 self.render_editor(pal, rows, frac, thumb_top, thumb_h, entity.clone(), cx)
                     .into_any_element()
@@ -3869,8 +4023,10 @@ impl Render for Editor {
                     .font_family(ui_font()).text_size(px(12.)).text_color(rgb(pal.secondary))
                     .child(if self.marked.is_some() {
                         "输入法组字中…".to_string()
-                    } else if self.md_preview {
-                        format!("👁 Markdown 预览 · {} 回编辑", shortcut_hint("Shift+V"))
+                    } else if self.md_mode == MdMode::Preview {
+                        format!("👁 Markdown 预览 · {} 切换视图", shortcut_hint("Shift+V"))
+                    } else if self.md_mode == MdMode::Split {
+                        format!("◧ Markdown 分屏 · {} 切换视图", shortcut_hint("Shift+V"))
                     } else if dirty {
                         "● 未保存".to_string()
                     } else {
@@ -3987,7 +4143,7 @@ fn main() {
                         replace_open: false,
                         replace_query: String::new(),
                         find_focus_replace: false,
-                        md_preview: false,
+                        md_mode: MdMode::Edit,
                         md_blocks: Vec::new(),
                         md_scroll: 0.0,
                         tail: false,
@@ -4015,7 +4171,7 @@ fn main() {
                                 if editor.doc.is_none() && editor.untitled.is_none() {
                                     editor.doc = Some(doc);
                                     editor.path = Some(path.clone());
-                                    editor.md_preview = md;
+                                    editor.md_mode = MdMode::from_is_markdown(md);
                                     if md {
                                         editor.rebuild_md();
                                     }
@@ -4025,7 +4181,7 @@ fn main() {
                                     let mut t = TabState::empty();
                                     t.doc = Some(doc);
                                     t.path = Some(path.clone());
-                                    t.md_preview = md;
+                                    t.md_mode = MdMode::from_is_markdown(md);
                                     editor.tabs.push(t);
                                     editor.active = editor.tabs.len() - 1;
                                     let t = std::mem::replace(
@@ -4114,7 +4270,7 @@ fn main() {
 mod tests {
     use super::{
         escape_outcome, mod_key, mono_font, next_drag_mode, shortcut_hint, toggle_menu, ui_font,
-        DragMode, EscapeOutcome,
+        DragMode, EscapeOutcome, MdMode,
     };
 
     #[test]
@@ -4202,5 +4358,46 @@ mod tests {
         assert_eq!(m, DragMode::Select);
         assert_eq!(next_drag_mode(m, true, false, false), DragMode::Select);
         assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+    }
+    #[test]
+    fn md_mode_cycle_and_panes() {
+        assert_eq!(MdMode::Edit.cycle(), MdMode::Split);
+        assert_eq!(MdMode::Split.cycle(), MdMode::Preview);
+        assert_eq!(MdMode::Preview.cycle(), MdMode::Edit);
+        assert!(MdMode::Edit.shows_editor() && !MdMode::Edit.shows_preview());
+        assert!(MdMode::Split.shows_editor() && MdMode::Split.shows_preview());
+        assert!(!MdMode::Preview.shows_editor() && MdMode::Preview.shows_preview());
+        assert_eq!(MdMode::from_is_markdown(true), MdMode::Preview);
+        assert_eq!(MdMode::from_is_markdown(false), MdMode::Edit);
+    }
+
+    #[test]
+    fn md_mode_buttons_only_for_markdown() {
+        use std::path::Path;
+        assert!(MdMode::buttons_visible(Some(Path::new("a.md"))));
+        assert!(MdMode::buttons_visible(Some(Path::new("a.MARKDOWN"))));
+        assert!(!MdMode::buttons_visible(Some(Path::new("a.txt"))));
+        assert!(!MdMode::buttons_visible(None));
+    }
+
+    #[test]
+    fn md_mode_large_file_guard() {
+        // At threshold: allowed. Over either limit: preview/split fall back.
+        assert_eq!(
+            MdMode::resolve(MdMode::Split, 5_000_000, 200_000),
+            (MdMode::Split, false)
+        );
+        assert_eq!(
+            MdMode::resolve(MdMode::Preview, 5_000_001, 10),
+            (MdMode::Edit, true)
+        );
+        assert_eq!(
+            MdMode::resolve(MdMode::Split, 10, 200_001),
+            (MdMode::Edit, true)
+        );
+        assert_eq!(
+            MdMode::resolve(MdMode::Edit, usize::MAX, usize::MAX),
+            (MdMode::Edit, false)
+        );
     }
 }

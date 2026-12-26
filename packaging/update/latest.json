@@ -1,1 +1,1 @@
-{"download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.0.exe", "notes": "0.5.0 新增 JSON/XML/YAML/Rust/Python 语法高亮；另存为可转换编码（UTF-8/GB18030/UTF-16LE）；退出时未保存修改弹窗确认；macOS 提供 GPUI 实验包。", "published_at": "2026-12-26", "version": "0.5.0"}
+{"download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.1.exe", "notes": "0.5.1 新增 Markdown 编辑/分屏/预览三模式切换（右上角按钮或 Ctrl+Shift+V），分屏两侧按比例同步滚动、编辑实时刷新预览。", "published_at": "2026-12-26", "version": "0.5.1"}
