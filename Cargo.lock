@@ -6218,7 +6218,7 @@ dependencies = [
 
 [[package]]
 name = "txtlens-app"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "eframe",
  "native-tls",
@@ -6230,7 +6230,7 @@ dependencies = [
 
 [[package]]
 name = "txtlens-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -6240,7 +6240,7 @@ dependencies = [
 
 [[package]]
 name = "txtlens-gpui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gpui",

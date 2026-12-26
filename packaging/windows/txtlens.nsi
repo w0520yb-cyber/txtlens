@@ -20,7 +20,7 @@ Unicode True
 
 !define APP_NAME "TxtLens"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.5.1"
+  !define APP_VERSION "0.5.2"
 !endif
 !define APP_PUBLISHER "TxtLens Contributors"
 !define APP_EXE "TxtLens.exe"

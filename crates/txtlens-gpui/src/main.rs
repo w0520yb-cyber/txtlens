@@ -188,6 +188,127 @@ impl MdMode {
     }
 }
 
+/// GPUI's default line height factor (`phi`) when none is set.
+const MD_DEFAULT_LINE_HEIGHT: f64 = 1.618;
+
+/// Estimated rendered text width: CJK/fullwidth glyphs take a full em,
+/// proportional Latin averages about half an em.
+fn md_text_width(text: &str, font_size: f64) -> f64 {
+    text.chars()
+        .map(|c| {
+            let wide = matches!(c,
+                '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{9fff}'
+                | '\u{a000}'..='\u{a4cf}' | '\u{ac00}'..='\u{d7a3}'
+                | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe6f}'
+                | '\u{ff00}'..='\u{ff60}' | '\u{20000}'..='\u{3fffd}');
+            if wide {
+                font_size
+            } else if c == ' ' {
+                font_size * 0.28
+            } else if c.is_ascii() {
+                font_size * 0.5
+            } else {
+                font_size * 0.6
+            }
+        })
+        .sum()
+}
+
+fn md_wrapped_lines(text_width: f64, avail_width: f64) -> f64 {
+    (text_width / avail_width.max(40.0)).ceil().max(1.0)
+}
+
+fn md_inline_lines(inlines: &[markdown::Inline], font_size: f64, avail_width: f64) -> f64 {
+    let width: f64 = inlines
+        .iter()
+        .map(|i| match i {
+            markdown::Inline::Text(t)
+            | markdown::Inline::Bold(t)
+            | markdown::Inline::Italic(t)
+            | markdown::Inline::Strike(t) => md_text_width(t, font_size),
+            // Inline code adds px(4) padding on both sides.
+            markdown::Inline::Code(t) => md_text_width(t, font_size) + 8.0,
+            markdown::Inline::Link { text, .. } => md_text_width(text, font_size),
+        })
+        .sum();
+    md_wrapped_lines(width, avail_width)
+}
+
+/// Estimated rendered Markdown preview height (px), mirroring the
+/// constants in `render_markdown` (paddings, margins, font sizes,
+/// line heights) and counting wrapped lines for the given column
+/// width. Used as the scroll limit in both Preview and Split modes
+/// and for proportional split scroll sync.
+fn md_content_height(blocks: &[markdown::Block], width: f64) -> f64 {
+    // Container py(24) top + bottom.
+    let mut h = 48.0;
+    for b in blocks {
+        h += match b {
+            markdown::Block::Heading { level, text } => {
+                let size = match level {
+                    1 => 28.0,
+                    2 => 22.0,
+                    3 => 18.0,
+                    _ => 16.0,
+                };
+                // pt(18) + pb(6), default line height, bold text.
+                24.0 + md_wrapped_lines(md_text_width(text, size) * 1.04, width)
+                    * size
+                    * MD_DEFAULT_LINE_HEIGHT
+            }
+            // py(5)*2 + 15px text at 1.65 line height.
+            markdown::Block::Paragraph(inlines) => {
+                10.0 + md_inline_lines(inlines, 15.0, width) * 15.0 * 1.65
+            }
+            markdown::Block::CodeBlock(code) => {
+                // my(8)*2 + p(16)*2, 13.5px mono at 1.5 line height;
+                // long lines wrap inside the padded box.
+                let lines: f64 = code
+                    .lines()
+                    .map(|l| md_wrapped_lines(md_text_width(l, 13.5) * 1.2, width - 32.0))
+                    .sum::<f64>()
+                    .max(1.0);
+                48.0 + lines * 13.5 * 1.5
+            }
+            // my(8)*2 + pl(14)/border, same text metrics as paragraph.
+            markdown::Block::Quote(inlines) => {
+                16.0 + md_inline_lines(inlines, 15.0, width - 16.0) * 15.0 * 1.65
+            }
+            markdown::Block::List { items } => items
+                .iter()
+                .map(|(depth, _, inlines)| {
+                    // py(2)*2, indent pl(24*(depth+1)) plus marker.
+                    let avail = width - 24.0 * (*depth as f64 + 1.0) - 18.0;
+                    4.0 + md_inline_lines(inlines, 15.0, avail) * 15.0 * 1.65
+                })
+                .sum(),
+            markdown::Block::Table { headers, rows } => {
+                // my(10)*2 + border; cells px(12)/py(8), 14px text at
+                // default line height; row height follows tallest cell.
+                let cols = headers.len().max(1) as f64;
+                let cell_avail = width / cols - 24.0;
+                let row_h = |cells: &[String]| {
+                    let lines = cells
+                        .iter()
+                        .map(|c| md_wrapped_lines(md_text_width(c, 14.0), cell_avail))
+                        .fold(1.0f64, f64::max);
+                    16.0 + lines * 14.0 * MD_DEFAULT_LINE_HEIGHT
+                };
+                22.0 + row_h(headers) + rows.iter().map(|r| row_h(r)).sum::<f64>()
+            }
+            // my(16)*2 + 1px rule.
+            markdown::Block::Rule => 33.0,
+        };
+    }
+    h
+}
+
+/// Scroll limit for the Markdown preview: content bottom aligned with
+/// the viewport bottom; zero when the content fits on one screen.
+fn md_max_scroll(blocks: &[markdown::Block], width: f64, viewport_h: f64) -> f64 {
+    (md_content_height(blocks, width) - viewport_h).max(0.0)
+}
+
 actions!(
     txtlens,
     [
@@ -452,6 +573,11 @@ struct Editor {
     md_mode: MdMode,
     md_blocks: Vec<markdown::Block>,
     md_scroll: f64,
+    /// Measured Markdown pane size (canvas), for the preview column
+    /// width and scroll limit; separate from the editor viewport so
+    /// split mode and window resizes in Preview stay accurate.
+    md_viewport_w: f32,
+    md_viewport_h: f32,
     tail: bool,
     tail_paused: bool,
     tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
@@ -1525,29 +1651,25 @@ impl Editor {
             self.rebuild_md();
         }
     }
-    /// Estimated rendered preview height (px) for proportional
-    /// scroll sync; exact heights need layout, so this is approximate.
-    fn md_content_height(&self) -> f64 {
-        let mut h = 48.0;
-        for b in &self.md_blocks {
-            h += match b {
-                markdown::Block::Heading { level, .. } => match level {
-                    1 => 64.0,
-                    2 => 52.0,
-                    3 => 42.0,
-                    _ => 38.0,
-                },
-                markdown::Block::Paragraph(_) => 36.0,
-                markdown::Block::CodeBlock(code) => {
-                    32.0 + code.lines().count().max(1) as f64 * 20.0
-                }
-                markdown::Block::Quote(_) => 44.0,
-                markdown::Block::List { items } => items.len() as f64 * 28.0,
-                markdown::Block::Table { rows, .. } => (rows.len() + 1) as f64 * 36.0 + 20.0,
-                markdown::Block::Rule => 33.0,
-            };
+    /// Preview text column width for the current pane/mode; the one
+    /// formula shared by rendering and height estimation.
+    fn md_preview_width(&self) -> f32 {
+        if self.md_mode == MdMode::Split {
+            (self.md_viewport_w - 48.0).clamp(260.0, 1100.0)
+        } else {
+            (self.md_viewport_w - 96.0).clamp(320.0, 1100.0)
         }
-        h
+    }
+    /// Preview scroll limit from the calibrated height estimate.
+    fn md_max_scroll(&self) -> f64 {
+        md_max_scroll(
+            &self.md_blocks,
+            self.md_preview_width() as f64,
+            self.md_viewport_h as f64,
+        )
+    }
+    fn clamp_md_scroll(&mut self) {
+        self.md_scroll = self.md_scroll.clamp(0.0, self.md_max_scroll());
     }
     fn sync_md_scroll_from_editor(&mut self) {
         if self.md_mode != MdMode::Split {
@@ -1559,14 +1681,13 @@ impl Editor {
         } else {
             0.0
         };
-        let max_md = (self.md_content_height() - self.viewport_h as f64).max(0.0);
-        self.md_scroll = ratio.clamp(0.0, 1.0) * max_md;
+        self.md_scroll = ratio.clamp(0.0, 1.0) * self.md_max_scroll();
     }
     fn sync_editor_scroll_from_md(&mut self) {
         if self.md_mode != MdMode::Split {
             return;
         }
-        let max_md = (self.md_content_height() - self.viewport_h as f64).max(0.0);
+        let max_md = self.md_max_scroll();
         let ratio = if max_md > 0.0 {
             self.md_scroll / max_md
         } else {
@@ -3342,12 +3463,11 @@ impl Editor {
     }
 
     fn render_markdown(&mut self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        // Content may have shrunk or the pane grown since the last
+        // scroll; never render scrolled past the content bottom.
+        self.clamp_md_scroll();
         let blocks = self.md_blocks.clone();
-        let width = if self.md_mode == MdMode::Split {
-            (self.viewport_w - 48.0).clamp(260.0, 1100.0)
-        } else {
-            (self.viewport_w - 96.0).clamp(320.0, 1100.0)
-        };
+        let width = self.md_preview_width();
         let inline_div = |inlines: &[markdown::Inline], size: f32, pal: Palette| {
             div()
                 .flex()
@@ -3511,15 +3631,25 @@ impl Editor {
                     ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
                     ScrollDelta::Lines(p) => p.y as f64 * 60.0,
                 };
-                let max_md = if this.md_mode == MdMode::Split {
-                    (this.md_content_height() - this.viewport_h as f64).max(0.0)
-                } else {
-                    f64::MAX
-                };
-                this.md_scroll = (this.md_scroll - dy).clamp(0.0, max_md.max(0.0));
+                // Same calibrated limit in Preview and Split: content
+                // bottom at the viewport bottom, no blank overscroll.
+                this.md_scroll = (this.md_scroll - dy).clamp(0.0, this.md_max_scroll());
                 this.sync_editor_scroll_from_md();
                 cx.notify();
             }))
+            .child(
+                canvas(|_, _, _| (), {
+                    let entity = cx.entity();
+                    move |bounds, _, _, cx| {
+                        entity.update(cx, |this, _| {
+                            this.md_viewport_w = f32::from(bounds.size.width);
+                            this.md_viewport_h = f32::from(bounds.size.height);
+                        });
+                    }
+                })
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .absolute()
@@ -4146,6 +4276,8 @@ fn main() {
                         md_mode: MdMode::Edit,
                         md_blocks: Vec::new(),
                         md_scroll: 0.0,
+                        md_viewport_w: 1100.0,
+                        md_viewport_h: 600.0,
                         tail: false,
                         tail_paused: false,
                         tail_stamp: None,
@@ -4269,9 +4401,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_outcome, mod_key, mono_font, next_drag_mode, shortcut_hint, toggle_menu, ui_font,
-        DragMode, EscapeOutcome, MdMode,
+        escape_outcome, md_content_height, md_max_scroll, mod_key, mono_font, next_drag_mode,
+        shortcut_hint, toggle_menu, ui_font, DragMode, EscapeOutcome, MdMode,
     };
+    use crate::markdown::{Block, Inline};
 
     #[test]
     fn platform_fonts_and_mod_key() {
@@ -4399,5 +4532,53 @@ mod tests {
             MdMode::resolve(MdMode::Edit, usize::MAX, usize::MAX),
             (MdMode::Edit, false)
         );
+    }
+
+    #[test]
+    fn md_short_doc_cannot_scroll() {
+        // Screenshot case: a few rendered lines in a tall viewport must
+        // have zero scroll range (no scrolling into blank space).
+        let blocks = vec![
+            Block::Heading {
+                level: 1,
+                text: "标题".into(),
+            },
+            Block::Paragraph(vec![Inline::Text("短段落".into())]),
+            Block::List {
+                items: vec![(0, false, vec![Inline::Text("一项".into())])],
+            },
+        ];
+        assert_eq!(md_max_scroll(&blocks, 1100.0, 900.0), 0.0);
+        assert_eq!(md_max_scroll(&[], 1100.0, 900.0), 0.0);
+    }
+
+    #[test]
+    fn md_long_doc_max_scroll_matches_content() {
+        let blocks: Vec<Block> = (0..100)
+            .map(|_| Block::Paragraph(vec![Inline::Text("一行文字".into())]))
+            .collect();
+        let content = md_content_height(&blocks, 1100.0);
+        // 48 container padding + 100 * (5+5 padding + 15*1.65 line).
+        assert!((content - (48.0 + 100.0 * 34.75)).abs() < 0.01, "{content}");
+        assert!((md_max_scroll(&blocks, 1100.0, 900.0) - (content - 900.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn md_wrapped_paragraph_counts_extra_lines() {
+        // 200 CJK chars at 15px in a 750px column wrap to 4 lines
+        // (50 chars/line), not 1: height must grow so the bottom is
+        // reachable, and narrower columns must be taller.
+        let blocks = vec![Block::Paragraph(vec![Inline::Text("字".repeat(200))])];
+        let wide = md_content_height(&blocks, 750.0);
+        assert!((wide - (48.0 + 10.0 + 4.0 * 24.75)).abs() < 0.01, "{wide}");
+        assert!(md_content_height(&blocks, 375.0) > wide);
+    }
+
+    #[test]
+    fn md_code_block_height_includes_padding_and_margin() {
+        // my 8*2 + padding 16*2 + 3 lines * 13.5*1.5.
+        let blocks = vec![Block::CodeBlock("a\nb\nc".into())];
+        let h = md_content_height(&blocks, 1100.0);
+        assert!((h - (48.0 + 48.0 + 3.0 * 20.25)).abs() < 0.01, "{h}");
     }
 }

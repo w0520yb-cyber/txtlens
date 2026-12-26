@@ -1,1 +1,1 @@
-{"download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.1.exe", "notes": "0.5.1 新增 Markdown 编辑/分屏/预览三模式切换（右上角按钮或 Ctrl+Shift+V），分屏两侧按比例同步滚动、编辑实时刷新预览。", "published_at": "2026-12-26", "version": "0.5.1"}
+{"download_url": "https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.2.exe", "notes": "0.5.2 修复 Markdown 预览可无限向下滚动出空白的问题，滚动到底即停。", "published_at": "2026-12-26", "version": "0.5.2"}
