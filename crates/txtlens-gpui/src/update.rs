@@ -380,6 +380,175 @@ pub fn update_url() -> String {
     manifest_url()
 }
 
+/// HTTP 超时配置。`read`/`write` 是单次 socket 读写的等待上限（分段
+/// 超时），不是整次请求总时长；`overall` 为 ureq 的全局 deadline，
+/// 一旦设置会覆盖 read/write（见 ureq 文档），下载时故意不设：
+/// 只要数据在持续到达就不杀，60 秒完全无数据才判死，慢网下
+/// 4.5MB 安装包也能下完。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    pub connect: std::time::Duration,
+    pub read: std::time::Duration,
+    pub write: std::time::Duration,
+    pub overall: Option<std::time::Duration>,
+}
+
+/// 清单拉取超时。原先 connect/read 各 5 秒，低配服务器+慢网容易
+/// 还没连上就超时；放宽到 15 秒并配合自动重试。
+pub const MANIFEST_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    connect: std::time::Duration::from_secs(15),
+    read: std::time::Duration::from_secs(15),
+    write: std::time::Duration::from_secs(15),
+    overall: None,
+};
+
+/// 安装包下载超时。原先 connect 10 秒（解析出多个 IP 时 ureq 还会
+/// 把 connect deadline 对半分给每个地址），真机报 connection
+/// timed out；放宽到 20 秒，read 分段 60 秒，不设总时长上限。
+pub const DOWNLOAD_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    connect: std::time::Duration::from_secs(20),
+    read: std::time::Duration::from_secs(60),
+    write: std::time::Duration::from_secs(20),
+    overall: None,
+};
+
+/// 网络请求最多尝试次数（首次 + 2 次自动重试）。
+pub const MAX_ATTEMPTS: u32 = 3;
+
+/// 第 `retry` 次重试（1 起）前的等待，间隔递增。
+pub fn retry_delay(retry: u32) -> std::time::Duration {
+    match retry {
+        0 | 1 => std::time::Duration::from_secs(1),
+        _ => std::time::Duration::from_secs(3),
+    }
+}
+
+/// 单次尝试的错误分类：瞬时网络问题可重试，校验/本地/配置类不重试。
+#[derive(Debug)]
+enum AttemptError {
+    Cancelled,
+    Retryable(String),
+    Fatal(String),
+}
+
+impl AttemptError {
+    fn into_message(self) -> String {
+        match self {
+            AttemptError::Cancelled => "已取消".to_owned(),
+            AttemptError::Retryable(m) | AttemptError::Fatal(m) => m,
+        }
+    }
+}
+
+/// HTTP 状态是否值得重试：408/429 与 5xx 是瞬时问题，其余 4xx 重试无用。
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 429) || (500..600).contains(&code)
+}
+
+/// 把 ureq/IO 的英文原始错误翻成用户能懂的提示，区分超时与连接失败，
+/// 并给出手动下载地址（可复制）兜底。
+fn friendly_network_error(action: &str, raw: &str, manual_url: Option<&str>) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let reason = if lower.contains("timed out") || lower.contains("timeout") {
+        "连接超时（服务器响应太慢或网络不稳定）"
+    } else if lower.contains("dns") {
+        "域名解析失败（网络或 DNS 不稳定）"
+    } else if lower.contains("connection") || lower.contains("connect") {
+        "连接失败（服务器暂时连不上）"
+    } else {
+        "网络请求失败"
+    };
+    let mut msg = format!(
+        "{action}{reason}，已自动重试 {} 次仍未成功。",
+        MAX_ATTEMPTS - 1
+    );
+    match manual_url {
+        Some(url) => {
+            msg.push_str(&format!("请稍后再点「重试下载」，或手动下载安装：\n{url}"));
+        }
+        None => msg.push_str("请检查网络后稍后重试。"),
+    }
+    msg.push_str(&format!("\n（详情：{raw}）"));
+    msg
+}
+
+/// ureq 传输错误分类：DNS/连接/IO/代理连接等瞬时问题可重试，
+/// URL/协议/配置类错误重试无用。
+fn classify_transport(action: &str, e: &ureq::Error, manual_url: Option<&str>) -> AttemptError {
+    let retryable = matches!(
+        e.kind(),
+        ureq::ErrorKind::Dns
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::Io
+            | ureq::ErrorKind::ProxyConnect
+            | ureq::ErrorKind::BadStatus
+            | ureq::ErrorKind::BadHeader
+    );
+    let msg = friendly_network_error(action, &e.to_string(), manual_url);
+    if retryable {
+        AttemptError::Retryable(msg)
+    } else {
+        AttemptError::Fatal(msg)
+    }
+}
+
+fn classify_status(action: &str, code: u16, manual_url: Option<&str>) -> AttemptError {
+    let mut msg = format!("{action}失败：服务器返回 HTTP {code}。");
+    if is_retryable_status(code) {
+        msg.push_str(&format!("已自动重试 {} 次仍未成功。", MAX_ATTEMPTS - 1));
+    }
+    if let Some(url) = manual_url {
+        msg.push_str(&format!("请稍后再点「重试下载」，或手动下载安装：\n{url}"));
+    }
+    if is_retryable_status(code) {
+        AttemptError::Retryable(msg)
+    } else {
+        AttemptError::Fatal(msg)
+    }
+}
+
+/// 通用重试：最多 [`MAX_ATTEMPTS`] 次，只重试 `Retryable`，
+/// 间隔递增（1s、3s）；取消在每次尝试前与等待后都检查。
+/// `sleep` 注入便于单测不真等，生产传可取消的分段睡眠。
+fn with_retry<T>(
+    cancel: &std::sync::atomic::AtomicBool,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut op: impl FnMut() -> Result<T, AttemptError>,
+) -> Result<T, AttemptError> {
+    use std::sync::atomic::Ordering;
+    let mut attempt = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AttemptError::Cancelled);
+        }
+        attempt += 1;
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(AttemptError::Retryable(msg)) if attempt < MAX_ATTEMPTS => {
+                sleep(retry_delay(attempt));
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AttemptError::Cancelled);
+                }
+                let _ = msg;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 可取消睡眠：分段睡，取消置位立即返回（重试等待期间点取消不卡）。
+fn sleep_cancellable(cancel: &std::sync::atomic::AtomicBool, total: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + total;
+    while !cancel.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(100)));
+    }
+}
+
 /// 构建带 TLS 后端的 HTTP agent。
 ///
 /// ureq 的 `native-tls` feature 只提供 connector 类型，不会自动成为默认
@@ -387,38 +556,49 @@ pub fn update_url() -> String {
 /// `Unknown Scheme: cannot make HTTPS request because no TLS backend is
 /// configured`（0.1.1 真机故障，此前只测了 http 本地清单没暴露）。
 fn build_agent() -> Result<ureq::Agent, String> {
-    build_agent_with_timeouts(5, 5)
+    build_agent_with(MANIFEST_TIMEOUTS, false)
 }
 
-/// connect/read 分开设：清单拉取 5 秒速败；安装包下载读超时放宽，
-/// 避免慢网络下 6MB 包被总超时误杀（ureq timeout_read 是单次读等待）。
-fn build_agent_with_timeouts(connect_secs: u64, read_secs: u64) -> Result<ureq::Agent, String> {
+fn build_agent_with(timeouts: HttpTimeouts, https_only: bool) -> Result<ureq::Agent, String> {
     let connector = native_tls::TlsConnector::new().map_err(|e| format!("初始化 TLS 失败：{e}"))?;
-    Ok(ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(connect_secs))
-        .timeout_read(std::time::Duration::from_secs(read_secs))
-        .timeout_write(std::time::Duration::from_secs(connect_secs))
-        .tls_connector(std::sync::Arc::new(connector))
-        .build())
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(timeouts.connect)
+        .timeout_read(timeouts.read)
+        .timeout_write(timeouts.write)
+        .https_only(https_only)
+        .tls_connector(std::sync::Arc::new(connector));
+    if let Some(overall) = timeouts.overall {
+        builder = builder.timeout(overall);
+    }
+    Ok(builder.build())
 }
 
-/// 拉取并解析清单（不做版本判定）。阻塞调用，5 秒超时，须在后台线程跑。
-pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
-    let agent = build_agent()?;
+fn fetch_manifest_once(url: &str) -> Result<Manifest, AttemptError> {
+    let agent = build_agent().map_err(AttemptError::Fatal)?;
     let body = match agent
         .get(url)
         .set("User-Agent", &format!("TxtLens/{CURRENT_VERSION}"))
         .call()
     {
-        Ok(resp) => resp
-            .into_string()
-            .map_err(|e| format!("读取更新清单失败：{e}"))?,
+        Ok(resp) => resp.into_string().map_err(|e| {
+            AttemptError::Retryable(friendly_network_error("检查更新", &e.to_string(), None))
+        })?,
         Err(ureq::Error::Status(code, _)) => {
-            return Err(format!("更新服务器返回 HTTP {code}"));
+            return Err(classify_status("检查更新", code, None));
         }
-        Err(e) => return Err(format!("连接更新服务器失败：{e}")),
+        Err(e) => return Err(classify_transport("检查更新", &e, None)),
     };
-    parse_manifest(&body)
+    parse_manifest(&body).map_err(AttemptError::Fatal)
+}
+
+/// 拉取并解析清单（不做版本判定）。阻塞调用，须在后台线程跑；
+/// 瞬时网络失败自动重试（见 [`MAX_ATTEMPTS`]）。
+pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    with_retry(&never_cancel, std::thread::sleep, || {
+        fetch_manifest_once(url)
+    })
+    .map_err(AttemptError::into_message)
 }
 
 fn newer_or_none(manifest: Manifest, current_version: &str) -> Option<Manifest> {
@@ -431,7 +611,7 @@ fn newer_or_none(manifest: Manifest, current_version: &str) -> Option<Manifest> 
 
 /// 检查一次：拉清单并与指定当前版本比较，有新版返回 `Some(manifest)`，
 /// 已是最新返回 `None`，网络/解析失败返回 `Err(原因)`（自动检查静默、
-/// 手动检查展示原因，由调用方决定）。阻塞调用，5 秒超时，后台线程跑。
+/// 手动检查展示原因，由调用方决定）。阻塞调用，后台线程跑。
 pub fn check_once_for_version(
     url: &str,
     current_version: &str,
@@ -730,7 +910,6 @@ pub fn download_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: &dyn Fn(DownloadProgress),
 ) -> Result<PathBuf, DownloadError> {
-    use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadError::Cancelled);
@@ -743,11 +922,48 @@ pub fn download_cancellable(
             ));
         }
     }
-    // installer_filename 同时做 https 校验与文件名合法性校验。
+    // installer_filename 同时做 https 校验与文件名合法性校验，
+    // 这类配置错误重试无用，先于网络直接失败。
     let filename = installer_filename(url).map_err(DownloadError::Failed)?;
     let dest = std::env::temp_dir().join(&filename);
-    let tmp = temp_download_path(&dest);
-    let agent = build_agent_with_timeouts(10, 30).map_err(DownloadError::Failed)?;
+    let mut attempt = 0u32;
+    let result = with_retry(
+        cancel,
+        |d| sleep_cancellable(cancel, d),
+        || {
+            attempt += 1;
+            if attempt > 1 {
+                // 重试从头下，进度归零让 UI 不显示旧的半截进度。
+                on_progress(DownloadProgress {
+                    downloaded: 0,
+                    total: None,
+                });
+            }
+            download_once(url, expected_sha256, &dest, cancel, on_progress)
+        },
+    );
+    match result {
+        Ok(path) => Ok(path),
+        Err(AttemptError::Cancelled) => Err(DownloadError::Cancelled),
+        Err(e) => Err(DownloadError::Failed(e.into_message())),
+    }
+}
+
+/// 单次下载尝试：流式写 `.part`、完整性/MZ/SHA256 校验后改名。
+/// 网络类失败标 Retryable（连接超时、读中断、不完整、5xx 等），
+/// 校验与本地文件失败标 Fatal 不重试；任一失败都删临时文件。
+fn download_once(
+    url: &str,
+    expected_sha256: Option<&str>,
+    dest: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &dyn Fn(DownloadProgress),
+) -> Result<PathBuf, AttemptError> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    let tmp = temp_download_path(dest);
+    // https_only：重定向也不许降级到 http。
+    let agent = build_agent_with(DOWNLOAD_TIMEOUTS, true).map_err(AttemptError::Fatal)?;
     let resp = match agent
         .get(url)
         .set("User-Agent", &format!("TxtLens/{CURRENT_VERSION}"))
@@ -755,42 +971,47 @@ pub fn download_cancellable(
     {
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, _)) => {
-            return Err(DownloadError::Failed(format!("下载服务器返回 HTTP {code}")));
+            return Err(classify_status("下载更新", code, Some(url)));
         }
-        Err(e) => return Err(DownloadError::Failed(format!("连接下载服务器失败：{e}"))),
+        Err(e) => return Err(classify_transport("下载更新", &e, Some(url))),
     };
     let total = resp
         .header("Content-Length")
         .and_then(|v| v.trim().parse::<u64>().ok());
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(&tmp)
-        .map_err(|e| DownloadError::Failed(format!("创建临时文件失败：{e}")))?;
+        .map_err(|e| AttemptError::Fatal(format!("创建临时文件失败：{e}")))?;
     let mut downloaded: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
-    let result = (|| -> Result<(), DownloadError> {
+    let result = (|| -> Result<(), AttemptError> {
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err(DownloadError::Cancelled);
+                return Err(AttemptError::Cancelled);
             }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| DownloadError::Failed(format!("下载中断：{e}")))?;
+            let n = reader.read(&mut buf).map_err(|e| {
+                AttemptError::Retryable(friendly_network_error(
+                    "下载更新",
+                    &e.to_string(),
+                    Some(url),
+                ))
+            })?;
             if n == 0 {
                 break;
             }
             file.write_all(&buf[..n])
-                .map_err(|e| DownloadError::Failed(format!("写入临时文件失败：{e}")))?;
+                .map_err(|e| AttemptError::Fatal(format!("写入临时文件失败：{e}")))?;
             downloaded += n as u64;
             on_progress(DownloadProgress { downloaded, total });
         }
         file.flush()
-            .map_err(|e| DownloadError::Failed(format!("写入临时文件失败：{e}")))?;
+            .map_err(|e| AttemptError::Fatal(format!("写入临时文件失败：{e}")))?;
         if let Some(total) = total {
             if downloaded != total {
-                return Err(DownloadError::Failed(format!(
-                    "下载不完整（应为 {}，实际 {}）",
+                return Err(AttemptError::Retryable(format!(
+                    "下载更新不完整（应为 {}，实际 {}），已自动重试 {} 次仍未成功。请稍后再点「重试下载」，或手动下载安装：\n{url}",
                     format_bytes(total),
-                    format_bytes(downloaded)
+                    format_bytes(downloaded),
+                    MAX_ATTEMPTS - 1
                 )));
             }
         }
@@ -803,15 +1024,15 @@ pub fn download_cancellable(
     }
     if let Err(e) = verify_installer(&tmp, expected_sha256) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(DownloadError::Failed(e));
+        return Err(AttemptError::Fatal(e));
     }
     // Windows 上 rename 不能覆盖已存在的目标，先删旧的同名安装包。
-    let _ = std::fs::remove_file(&dest);
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
+    let _ = std::fs::remove_file(dest);
+    if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(DownloadError::Failed(format!("保存安装包失败：{e}")));
+        return Err(AttemptError::Fatal(format!("保存安装包失败：{e}")));
     }
-    Ok(dest)
+    Ok(dest.to_path_buf())
 }
 
 /// 下载安装包（不可取消版）：https 校验、流式进度回调、MZ 与可选
@@ -1307,6 +1528,107 @@ mod tests {
             &|_| {},
         );
         assert!(matches!(r, Err(DownloadError::Cancelled)));
+    }
+
+    #[test]
+    fn timeout_configs_tolerate_slow_networks() {
+        // 真机故障：下载 connect 只有 10s（多 IP 时 ureq 还会再对半分），
+        // 低配服务器/慢网直接 connection timed out 且无重试。
+        assert!(MANIFEST_TIMEOUTS.connect >= std::time::Duration::from_secs(15));
+        assert!(MANIFEST_TIMEOUTS.read >= std::time::Duration::from_secs(15));
+        assert!(DOWNLOAD_TIMEOUTS.connect >= std::time::Duration::from_secs(15));
+        // read 是单次读等待（分段），60s 无数据才判死；只要在持续
+        // 下载就不设总时长上限，慢网下 4.5MB 也能下完。
+        assert!(DOWNLOAD_TIMEOUTS.read >= std::time::Duration::from_secs(60));
+        assert_eq!(DOWNLOAD_TIMEOUTS.overall, None);
+    }
+
+    #[test]
+    fn retry_delays_increase_and_attempts_capped() {
+        assert_eq!(MAX_ATTEMPTS, 3);
+        assert_eq!(retry_delay(1), std::time::Duration::from_secs(1));
+        assert_eq!(retry_delay(2), std::time::Duration::from_secs(3));
+        assert!(retry_delay(2) > retry_delay(1));
+    }
+
+    #[test]
+    fn retry_helper_retries_transient_then_succeeds() {
+        let mut calls = 0;
+        let mut delays = Vec::new();
+        let result: Result<&str, AttemptError> = with_retry(
+            &std::sync::atomic::AtomicBool::new(false),
+            |d| delays.push(d),
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(AttemptError::Retryable("连接超时".into()))
+                } else {
+                    Ok("ok")
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(calls, 3);
+        assert_eq!(
+            delays,
+            vec![
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(3)
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_helper_stops_on_fatal_and_cancel() {
+        let mut calls = 0;
+        let result: Result<(), AttemptError> = with_retry(
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("致命错误不应等待重试"),
+            || {
+                calls += 1;
+                Err(AttemptError::Fatal("校验失败".into()))
+            },
+        );
+        assert!(matches!(result, Err(AttemptError::Fatal(_))));
+        assert_eq!(calls, 1);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result: Result<(), AttemptError> = with_retry(&cancel, |_| {}, || Ok(()));
+        assert!(matches!(result, Err(AttemptError::Cancelled)));
+    }
+
+    #[test]
+    fn http_status_retryability() {
+        assert!(is_retryable_status(408));
+        assert!(is_retryable_status(429));
+        assert!(is_retryable_status(500));
+        assert!(is_retryable_status(503));
+        assert!(!is_retryable_status(400));
+        assert!(!is_retryable_status(404));
+    }
+
+    #[test]
+    fn friendly_network_error_distinguishes_timeout() {
+        let timeout = friendly_network_error(
+            "下载更新",
+            "Connection Failed: Connect error: connection timed out (os error 10060)",
+            Some("https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.2.exe"),
+        );
+        assert!(timeout.contains("连接超时"), "{timeout}");
+        assert!(timeout.contains("已自动重试"), "{timeout}");
+        assert!(timeout.contains("手动下载"), "{timeout}");
+        assert!(
+            timeout.contains("https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.2.exe"),
+            "{timeout}"
+        );
+
+        let refused = friendly_network_error(
+            "下载更新",
+            "Connection Failed: Connect error: Connection refused",
+            None,
+        );
+        assert!(refused.contains("连接失败"), "{refused}");
+        assert!(!refused.contains("连接超时"), "{refused}");
     }
 
     /// 真实应用内下载验证（手动跑，需公网，会真下载约 6MB 安装包到临时

@@ -583,6 +583,9 @@ struct Editor {
     tail_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     scroll_x: f32,
     update_ui: UpdateUi,
+    /// Last known update manifest, kept across Downloading/Failed so
+    /// the failure dialog can offer retry / browser download / copy URL.
+    update_manifest: Option<update::Manifest>,
     update_open: bool,
     about_open: bool,
     keybind_open: bool,
@@ -1872,9 +1875,18 @@ impl Editor {
             };
             let _ = this.update(cx, |this: &mut Editor, cx| {
                 this.update_ui = match result {
-                    Ok((m, true)) => UpdateUi::Available(m),
-                    Ok(_) => UpdateUi::Latest,
-                    Err(e) => UpdateUi::Failed(e),
+                    Ok((m, true)) => {
+                        this.update_manifest = Some(m.clone());
+                        UpdateUi::Available(m)
+                    }
+                    Ok(_) => {
+                        this.update_manifest = None;
+                        UpdateUi::Latest
+                    }
+                    Err(e) => {
+                        this.update_manifest = None;
+                        UpdateUi::Failed(e)
+                    }
                 };
                 cx.notify();
             });
@@ -1884,8 +1896,14 @@ impl Editor {
     fn download_update(&mut self, cx: &mut Context<Self>) {
         let manifest = match &self.update_ui {
             UpdateUi::Available(m) => m.clone(),
+            // Retry after a failed download reuses the stored manifest.
+            UpdateUi::Failed(_) => match &self.update_manifest {
+                Some(m) => m.clone(),
+                None => return,
+            },
             _ => return,
         };
+        self.update_manifest = Some(manifest.clone());
         self.update_ui = UpdateUi::Downloading {
             downloaded: 0,
             total: None,
@@ -3398,6 +3416,17 @@ impl Editor {
             ),
             UpdateUi::Failed(e) => ("更新失败", e.clone(), false, false),
         };
+        // Failure actions: with a manifest (download/install failed)
+        // offer retry + browser download + copy URL; without one
+        // (check failed) offer re-check.
+        let failed_url = match &self.update_ui {
+            UpdateUi::Failed(_) => self
+                .update_manifest
+                .as_ref()
+                .map(|m| m.download_url.clone()),
+            _ => None,
+        };
+        let show_recheck = matches!(self.update_ui, UpdateUi::Failed(_)) && failed_url.is_none();
         self.modal_card(
             pal,
             440.,
@@ -3419,6 +3448,7 @@ impl Editor {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(10.))
                         .mt(px(20.))
@@ -3429,6 +3459,54 @@ impl Editor {
                             this.update_open = false;
                             cx.notify();
                         }))
+                        .when_some(failed_url.clone(), |d, url| {
+                            let copy_url = url.clone();
+                            d.child(self.dialog_btn(
+                                "复制地址",
+                                pal,
+                                false,
+                                cx,
+                                move |this, _w, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_url.clone(),
+                                    ));
+                                    this.status_msg = "下载地址已复制".into();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.dialog_btn(
+                                "浏览器下载",
+                                pal,
+                                false,
+                                cx,
+                                move |this, _w, cx| {
+                                    if let Err(e) = update::open_download_url(&url) {
+                                        this.update_ui = UpdateUi::Failed(e);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.dialog_btn(
+                                "重试下载",
+                                pal,
+                                true,
+                                cx,
+                                |this, _w, cx| {
+                                    this.download_update(cx);
+                                },
+                            ))
+                        })
+                        .when(show_recheck, |d| {
+                            d.child(self.dialog_btn(
+                                "重新检查",
+                                pal,
+                                true,
+                                cx,
+                                |this, _w, cx| {
+                                    this.check_update(true, cx);
+                                },
+                            ))
+                        })
                         .when(show_download, |d| {
                             d.child(self.dialog_btn(
                                 "下载更新",
@@ -4283,6 +4361,7 @@ fn main() {
                         tail_stamp: None,
                         scroll_x: 0.0,
                         update_ui: UpdateUi::Idle,
+                        update_manifest: None,
                         update_open: false,
                         about_open: false,
                         keybind_open: false,
@@ -4373,6 +4452,7 @@ fn main() {
                                 if update::should_prompt(&m, update::CURRENT_VERSION, &state, false)
                                 {
                                     let _ = this.update(cx, |this: &mut Editor, cx| {
+                                        this.update_manifest = Some(m.clone());
                                         this.update_ui = UpdateUi::Available(m);
                                         this.update_open = true;
                                         cx.notify();
