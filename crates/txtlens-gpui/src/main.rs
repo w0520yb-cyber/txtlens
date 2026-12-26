@@ -50,6 +50,19 @@ fn toggle_menu(current: Option<usize>, clicked: usize) -> Option<usize> {
     }
 }
 
+/// Stable id for any element using `.hover(...)`.
+///
+/// GPUI persists hover state in element state keyed by element id, and its
+/// mouse-move handler only calls `cx.notify` when that state exists. A
+/// plain `div()` without `.id(...)` therefore never triggers a redraw on
+/// hover: the highlight only appears at the next unrelated redraw (e.g.
+/// the 530ms cursor-blink tick), which feels like the background lagging
+/// behind the mouse. Every hoverable element must carry a stable, unique
+/// id via this helper (kind distinguishes element groups, index the slot).
+fn hover_element_id(kind: &'static str, index: usize) -> ElementId {
+    ElementId::named_usize(kind, index)
+}
+
 /// Platform UI font. macOS: `.SystemUIFont` resolves to SF Pro (CoreText
 /// falls back to PingFang SC for CJK); Windows: Segoe UI (DirectWrite
 /// falls back to Microsoft YaHei); Linux: DejaVu Sans.
@@ -2622,6 +2635,7 @@ impl Editor {
             )
             .child(
                 div()
+                    .id(hover_element_id("empty-open", 0))
                     .mt(px(24.))
                     .w(px(220.))
                     .h(px(40.))
@@ -2644,6 +2658,7 @@ impl Editor {
             )
             .child(
                 div()
+                    .id(hover_element_id("empty-new", 0))
                     .mt(px(10.))
                     .w(px(220.))
                     .h(px(40.))
@@ -2677,9 +2692,10 @@ impl Editor {
                                 .text_color(rgb(pal.tertiary))
                                 .child("最近文件"),
                         )
-                        .children(recent_items.into_iter().map(
-                            |(name, path_text, path, exists)| {
+                        .children(recent_items.into_iter().enumerate().map(
+                            |(ri, (name, path_text, path, exists))| {
                                 div()
+                                    .id(hover_element_id("recent-file", ri))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -2842,6 +2858,7 @@ impl Editor {
             })
             .child(
                 div()
+                    .id(hover_element_id("scrollbar-thumb", 0))
                     .absolute()
                     .top(px(thumb_top))
                     .right(px(2.))
@@ -2993,6 +3010,7 @@ impl Editor {
         f: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
     ) -> impl IntoElement {
         div()
+            .id(hover_element_id(label, 1))
             .px(px(8.))
             .py(px(4.))
             .rounded(px(6.))
@@ -3020,6 +3038,7 @@ impl Editor {
         f: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
     ) -> impl IntoElement {
         div()
+            .id(hover_element_id(label, 2))
             .h(px(36.))
             .px(px(20.))
             .flex()
@@ -3188,10 +3207,10 @@ impl Editor {
 
     fn render_keybindings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let search = self.keybind_search.to_lowercase();
-        let mut rows: Vec<gpui::Div> = Vec::new();
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
         let mut last_group = "";
         let mut first_group = true;
-        for action in KbAction::ALL {
+        for (action_idx, action) in KbAction::ALL.iter().enumerate() {
             if !search.is_empty()
                 && !action.label().to_lowercase().contains(&search)
                 && !self
@@ -3213,7 +3232,8 @@ impl Editor {
                         .text_size(px(12.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(pal.secondary))
-                        .child(last_group.to_string()),
+                        .child(last_group.to_string())
+                        .into_any_element(),
                 );
                 first_group = false;
             }
@@ -3221,6 +3241,7 @@ impl Editor {
             let action = *action;
             rows.push(
                 div()
+                    .id(hover_element_id("keybind-row", action_idx))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3264,6 +3285,7 @@ impl Editor {
                     )
                     .child(
                         div()
+                            .id(hover_element_id("keybind-edit", action_idx))
                             .ml(px(12.))
                             .px(px(8.))
                             .py(px(4.))
@@ -3285,7 +3307,8 @@ impl Editor {
                                 }),
                             )
                             .child("修改"),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
         self.modal_card(
@@ -4114,7 +4137,7 @@ impl Render for Editor {
                     .children(menus.into_iter().enumerate().map(|(mi, (title, items))| {
                         div().relative()
                             .child(
-                                div().px(px(10.)).py(px(4.)).rounded(px(5.))
+                                div().id(hover_element_id("menu-title", mi)).px(px(10.)).py(px(4.)).rounded(px(5.))
                                     .text_size(px(13.)).text_color(rgb(pal.secondary))
                                     .when(menu_open == Some(mi), |d| d.bg(rgb(pal.input_bg)).text_color(rgb(pal.text)))
                                     .hover(|s| s.bg(rgb(pal.input_bg)).text_color(rgb(pal.text)))
@@ -4129,8 +4152,8 @@ impl Render for Editor {
                                 div().absolute().top(px(28.)).left_0().w(px(240.)).p(px(4.))
                                     .rounded(px(8.)).bg(rgb(pal.card)).border_1()
                                     .border_color(rgb(pal.border)).shadow_lg()
-                                    .children(items.into_iter().map(|(label, hint_text, action_id)| {
-                                        div().flex().flex_row().items_center().h(px(28.))
+                                    .children(items.into_iter().enumerate().map(|(ii, (label, hint_text, action_id))| {
+                                        div().id(hover_element_id("menu-item", mi * 16 + ii)).flex().flex_row().items_center().h(px(28.))
                                             .px(px(10.)).rounded(px(5.))
                                             .hover(|s| s.bg(rgb(pal.input_bg)))
                                             .cursor(CursorStyle::PointingHand)
@@ -4151,7 +4174,7 @@ impl Render for Editor {
                     .bg(rgb(pal.chrome)).border_b_1().border_color(rgb(pal.border))
                     .font_family(ui_font()).overflow_hidden()
                     .children(tab_items.into_iter().enumerate().map(|(i, (label, tab_dirty))| {
-                        div().flex().flex_row().items_center().gap(px(6.))
+                        div().id(hover_element_id("tab", i)).flex().flex_row().items_center().gap(px(6.))
                             .px(px(12.)).py(px(4.)).rounded(px(8.))
                             .when(i == active, |d| d.bg(rgb(pal.tab_active)))
                             .hover(|s| s.bg(rgb(pal.input_bg)))
@@ -4166,7 +4189,7 @@ impl Render for Editor {
                                 .text_color(rgb(if i == active { pal.text } else { pal.secondary }))
                                 .child(if tab_dirty { format!("● {label}") } else { label }))
                             .child(
-                                div().text_size(px(12.)).text_color(rgb(pal.tertiary))
+                                div().id(hover_element_id("tab-close", i)).text_size(px(12.)).text_color(rgb(pal.tertiary))
                                     .hover(|s| s.text_color(rgb(pal.text)))
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _e: &MouseDownEvent, _w, cx| {
                                         cx.stop_propagation();
@@ -4176,7 +4199,7 @@ impl Render for Editor {
                             )
                     }))
                     .child(
-                        div().px(px(8.)).py(px(4.)).rounded(px(8.))
+                        div().id(hover_element_id("new-tab", 0)).px(px(8.)).py(px(4.)).rounded(px(8.))
                             .text_size(px(15.)).text_color(rgb(pal.secondary))
                             .hover(|s| s.bg(rgb(pal.input_bg)))
                             .cursor(CursorStyle::PointingHand)
@@ -4191,7 +4214,7 @@ impl Render for Editor {
                                 .p(px(2.)).rounded(px(8.)).bg(rgb(pal.input_bg))
                                 .children([MdMode::Edit, MdMode::Split, MdMode::Preview].into_iter().map(|mode| {
                                     let selected = self.md_mode == mode;
-                                    div().px(px(10.)).py(px(3.)).rounded(px(6.))
+                                    div().id(hover_element_id("md-mode", mode as usize)).px(px(10.)).py(px(3.)).rounded(px(6.))
                                         .text_size(px(12.))
                                         .text_color(rgb(if selected { pal.text } else { pal.secondary }))
                                         .when(selected, |d| d.bg(rgb(pal.card)).shadow_sm())
@@ -4481,8 +4504,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_outcome, md_content_height, md_max_scroll, mod_key, mono_font, next_drag_mode,
-        shortcut_hint, toggle_menu, ui_font, DragMode, EscapeOutcome, MdMode,
+        escape_outcome, hover_element_id, md_content_height, md_max_scroll, mod_key, mono_font,
+        next_drag_mode, shortcut_hint, toggle_menu, ui_font, DragMode, EscapeOutcome, MdMode,
     };
     use crate::markdown::{Block, Inline};
 
@@ -4556,6 +4579,33 @@ mod tests {
         // Moving over text mid-drag keeps Scrollbar until release.
         assert_eq!(next_drag_mode(m, false, true, false), DragMode::Scrollbar);
         assert_eq!(next_drag_mode(m, false, false, true), DragMode::None);
+    }
+
+    #[test]
+    fn hover_element_ids_are_stable_and_unique() {
+        // GPUI only persists hover state (and notifies on mouse-move) for
+        // elements with an id; ids must be stable across frames and unique
+        // per element, or menu highlight lags until the next timed redraw.
+        assert_eq!(
+            hover_element_id("menu-item", 3),
+            hover_element_id("menu-item", 3)
+        );
+        assert_ne!(
+            hover_element_id("menu-item", 3),
+            hover_element_id("menu-item", 4)
+        );
+        assert_ne!(
+            hover_element_id("menu-item", 3),
+            hover_element_id("menu-title", 3)
+        );
+        // Every menu title/item slot across all four menus is distinct.
+        let mut ids = std::collections::HashSet::new();
+        for mi in 0..4 {
+            assert!(ids.insert(hover_element_id("menu-title", mi)));
+            for ii in 0..16 {
+                assert!(ids.insert(hover_element_id("menu-item", mi * 16 + ii)));
+            }
+        }
     }
 
     #[test]

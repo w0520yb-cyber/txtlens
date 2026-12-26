@@ -30,7 +30,7 @@
 
 | Платформа | Скачать |
 |---|---|
-| **Windows** (установщик для текущего пользователя, права администратора не нужны) | **[TxtLens-Setup-0.5.3.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.3.exe)** |
+| **Windows** (установщик для текущего пользователя, права администратора не нужны) | **[TxtLens-Setup-0.5.4.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.4.exe)** |
 | Все платформы / другие версии | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Установщик Windows пока не подписан, поэтому SmartScreen может предупредить

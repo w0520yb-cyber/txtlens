@@ -156,7 +156,7 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
 ```powershell
 makensis /INPUTCHARSET UTF8 packaging\windows\txtlens.nsi
 # 覆盖版本/源 exe（脚本为 UTF-8 无 BOM，必须带 /INPUTCHARSET UTF8）：
-makensis /INPUTCHARSET UTF8 /DAPP_VERSION=0.5.3 /DSOURCE_EXE=C:\path\txtlens-gpui.exe packaging\windows\txtlens.nsi
+makensis /INPUTCHARSET UTF8 /DAPP_VERSION=0.5.4 /DSOURCE_EXE=C:\path\txtlens-gpui.exe packaging\windows\txtlens.nsi
 # 产物：packaging\windows\output\TxtLens-Setup-<版本>.exe
 ```
 

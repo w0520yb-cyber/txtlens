@@ -30,7 +30,7 @@
 
 | Plataforma | Download |
 |---|---|
-| **Windows** (instalador por usuário, sem administrador) | **[TxtLens-Setup-0.5.3.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.3.exe)** |
+| **Windows** (instalador por usuário, sem administrador) | **[TxtLens-Setup-0.5.4.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.4.exe)** |
 | Todas as plataformas / outras versões | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > O instalador do Windows ainda não é assinado, então o SmartScreen pode
