@@ -30,7 +30,7 @@
 
 | Platform | Download |
 |---|---|
-| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.5.4.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.4.exe)** |
+| **Windows** (installer, per-user, no admin needed) | **[TxtLens-Setup-0.5.5.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.5.exe)** |
 | All platforms / other versions | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > The Windows installer is not code-signed yet, so SmartScreen may warn on

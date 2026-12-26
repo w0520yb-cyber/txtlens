@@ -50,6 +50,16 @@ fn toggle_menu(current: Option<usize>, clicked: usize) -> Option<usize> {
     }
 }
 
+/// Clicking anywhere outside the open menu closes it. Wired via
+/// `on_mouse_down_out` on the open menu's wrapper (title + dropdown):
+/// GPUI fires it in the capture phase and, without `stop_propagation`,
+/// the same click still reaches its target — editor clicks place the
+/// caret, another menu title then toggles open (switch), and the open
+/// menu's own title is inside the wrapper so it only toggles closed.
+fn close_menu_on_outside_click(_current: Option<usize>) -> Option<usize> {
+    None
+}
+
 /// Stable id for any element using `.hover(...)`.
 ///
 /// GPUI persists hover state in element state keyed by element id, and its
@@ -4135,7 +4145,21 @@ impl Render for Editor {
                     .bg(rgb(pal.chrome)).border_b_1().border_color(rgb(pal.border))
                     .font_family(ui_font())
                     .children(menus.into_iter().enumerate().map(|(mi, (title, items))| {
-                        div().relative()
+                        div().id(hover_element_id("menu", mi)).relative()
+                            // Only the open menu watches for outside clicks;
+                            // attaching to every menu would let a sibling
+                            // wrapper close-then-reopen on title clicks.
+                            // No stop_propagation: the click passes through
+                            // to the editor / other title / menu item.
+                            .when(menu_open == Some(mi), |d| {
+                                d.on_mouse_down_out(cx.listener(
+                                    |this, _e: &MouseDownEvent, _w, cx| {
+                                        this.menu_open =
+                                            close_menu_on_outside_click(this.menu_open);
+                                        cx.notify();
+                                    },
+                                ))
+                            })
                             .child(
                                 div().id(hover_element_id("menu-title", mi)).px(px(10.)).py(px(4.)).rounded(px(5.))
                                     .text_size(px(13.)).text_color(rgb(pal.secondary))
@@ -4504,10 +4528,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_outcome, hover_element_id, md_content_height, md_max_scroll, mod_key, mono_font,
-        next_drag_mode, shortcut_hint, toggle_menu, ui_font, DragMode, EscapeOutcome, MdMode,
+        close_menu_on_outside_click, escape_outcome, hover_element_id, md_content_height,
+        md_max_scroll, mod_key, mono_font, next_drag_mode, shortcut_hint, toggle_menu, ui_font,
+        DragMode, EscapeOutcome, MdMode,
     };
     use crate::markdown::{Block, Inline};
+
+    #[test]
+    fn menu_outside_click_closes_and_other_title_still_switches() {
+        // Clicking blank/editor area while 帮助 (3) is open closes it.
+        assert_eq!(close_menu_on_outside_click(Some(3)), None);
+        assert_eq!(close_menu_on_outside_click(None), None);
+        // Event order when clicking another title: the open menu's
+        // on_mouse_down_out fires first (capture), then the title's
+        // on_mouse_down toggles (bubble) — net effect is switching.
+        let after_outside = close_menu_on_outside_click(Some(3));
+        assert_eq!(toggle_menu(after_outside, 1), Some(1));
+        // Clicking the open menu's own title is inside its wrapper, so no
+        // outside-close fires; the toggle alone closes it (no reopen).
+        assert_eq!(toggle_menu(Some(3), 3), None);
+    }
 
     #[test]
     fn platform_fonts_and_mod_key() {

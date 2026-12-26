@@ -30,7 +30,7 @@
 
 | 平台 | 下载地址 |
 |---|---|
-| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.5.4.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.4.exe)** |
+| **Windows**（安装包，当前用户安装，无需管理员） | **[TxtLens-Setup-0.5.5.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.5.exe)** |
 | 全部平台 / 其他版本 | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows 安装包暂未代码签名，首次运行 SmartScreen 可能拦截，点
