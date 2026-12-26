@@ -39,6 +39,24 @@ pub struct SearchHit {
     pub byte_offset: usize,
 }
 
+/// Target encoding for [`Document::save_as_with_encoding`] (编码转换另存为).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveEncoding {
+    Utf8,
+    Gb18030,
+    Utf16Le,
+}
+
+impl SaveEncoding {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SaveEncoding::Utf8 => "UTF-8",
+            SaveEncoding::Gb18030 => "GB18030",
+            SaveEncoding::Utf16Le => "UTF-16LE",
+        }
+    }
+}
+
 /// Result of [`Document::refresh_from_disk`] (log tailing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
@@ -908,6 +926,73 @@ impl Document {
         for piece in &self.pieces {
             writer.write_all(self.piece_bytes(piece))?;
         }
+        writer.flush()
+    }
+
+    /// Like [`Document::save_as`], but transcode the content into `target`
+    /// encoding while streaming (编码转换：如 GBK 日志另存为 UTF-8）。
+    /// Decoding/encoding runs in 64 KiB chunks through a streaming decoder,
+    /// so a multi-GB file is never fully decoded into memory. When `target`
+    /// matches the document encoding the bytes are copied verbatim (BOM
+    /// preserved). Converting strips a source BOM; UTF-16LE output gets a
+    /// BOM, UTF-8/GB18030 output does not. Characters GB18030 cannot
+    /// represent are written as numeric character references by
+    /// `encoding_rs` (GB18030 covers all of Unicode, so this is rare).
+    /// Writing to the original path is refused, as in `save_as`.
+    pub fn save_as_with_encoding(
+        &self,
+        path: impl AsRef<Path>,
+        target: SaveEncoding,
+    ) -> io::Result<()> {
+        if target.name() == self.encoding_name {
+            return self.save_as(path);
+        }
+        let path = path.as_ref();
+        if let (Ok(target_path), Ok(original)) = (path.canonicalize(), self.path.canonicalize()) {
+            if target_path == original {
+                return Err(invalid(
+                    "save_as target is the original file, which is memory-mapped",
+                ));
+            }
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        if target == SaveEncoding::Utf16Le {
+            writer.write_all(&[0xFF, 0xFE])?;
+        }
+        let mut decoder = self.encoding.new_decoder();
+        let mut text = String::new();
+        let encode_and_write = |writer: &mut BufWriter<File>, text: &str| -> io::Result<()> {
+            match target {
+                SaveEncoding::Utf8 => writer.write_all(text.as_bytes()),
+                SaveEncoding::Gb18030 => writer.write_all(&GB18030.encode(text).0),
+                // encoding_rs encodes UTF-16 as UTF-8 (WHATWG); do it by hand.
+                SaveEncoding::Utf16Le => {
+                    let mut buf = Vec::with_capacity(text.len() * 2);
+                    for unit in text.encode_utf16() {
+                        buf.extend_from_slice(&unit.to_le_bytes());
+                    }
+                    writer.write_all(&buf)
+                }
+            }
+        };
+        for piece in &self.pieces {
+            for chunk in self.piece_bytes(piece).chunks(64 * 1024) {
+                text.clear();
+                // Reserve worst case so decode_to_string never reports
+                // OutputFull; the buffer is reused across chunks.
+                let need = decoder
+                    .max_utf8_buffer_length(chunk.len())
+                    .unwrap_or(chunk.len() * 3);
+                text.reserve(need);
+                let _ = decoder.decode_to_string(chunk, &mut text, false);
+                encode_and_write(&mut writer, &text)?;
+            }
+        }
+        text.clear();
+        text.reserve(16);
+        let _ = decoder.decode_to_string(&[], &mut text, true);
+        encode_and_write(&mut writer, &text)?;
         writer.flush()
     }
 

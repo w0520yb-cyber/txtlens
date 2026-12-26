@@ -70,3 +70,14 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      # macOS 主产物已切 GPUI（release.yml）：CI 额外做 release 构建，
+      # 覆盖 clippy/test 的 debug 构建查不到的链接与 Metal 着色器
+      # （shaders.metallib 需 Xcode 工具链，Linux 交叉 check 无法验证）。
+      # 只验证能构建出二进制，不启动 GUI（runner 无真机交互验证）。
+      - name: Build GPUI release binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release -p txtlens-gpui
+          file target/release/txtlens-gpui
+          ls -lh target/release/txtlens-gpui

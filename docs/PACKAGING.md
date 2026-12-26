@@ -1,8 +1,8 @@
 # TxtLens 打包与发布说明
 
 定位：Windows 先行、macOS 紧随、Linux 顺带。技术栈 GPUI + txtlens-core
-（0.4.0 起 Windows 正式版；egui 版 `txtlens-app` 标注 legacy，macOS/Linux
-在 GPUI 真机验证前继续用它构建），单二进制、无 WebView。本文只说明构建与打包；正式发布（GitHub Release、签名、
+（0.4.0 起 Windows 正式版；macOS 主产物已切 GPUI 并保留 egui legacy
+对照包，Linux 继续用 egui 版 `txtlens-app`），单二进制、无 WebView。本文只说明构建与打包；正式发布（GitHub Release、签名、
 公证）需发起人确认并用其账号处理，agent 不得自行发布。
 
 ## 本地构建
@@ -39,9 +39,11 @@ GNU 工具链（`stable-x86_64-pc-windows-gnu`）同样可构建，只需 windre
 - `.github/workflows/ci.yml`：push / PR 触发，windows/macos/ubuntu 三平台
   矩阵跑 fmt --check、clippy -D warnings、cargo test --workspace，带 cargo 缓存。
 - `.github/workflows/release.yml`：手动触发（workflow_dispatch）或推送 `v*`
-  标签触发，Windows `cargo build --release -p txtlens-gpui`、macOS/Linux
-  `cargo build --release -p txtlens-app`（legacy）后打包并上传
-  Actions artifact。它**不**创建 GitHub Release、**不**签名、**不**公证。
+  标签触发，Windows/macOS `cargo build --release -p txtlens-gpui`（macOS
+  另构建 egui legacy 对照包）、Linux `cargo build --release -p txtlens-app`
+  后打包并上传 Actions artifact。它**不**创建 GitHub Release、**不**签名、
+  **不**公证。ci.yml 的 macOS 任务另做 GPUI release 构建（验证链接与
+  Metal 着色器，Linux 交叉 check 因缺 Xcode 无法验证 metallib）。
 
 ## 三平台产物形态
 
@@ -49,7 +51,8 @@ GNU 工具链（`stable-x86_64-pc-windows-gnu`）同样可构建，只需 windre
 |---|---|---|---|
 | Windows x64 | `txtlens-<版本>-windows-x64.zip` | `TxtLens/TxtLens.exe` | 便携版，解压即用；未签名会触发 SmartScreen 提示 |
 | Windows x64 | `TxtLens-Setup-<版本>.exe` | NSIS 品牌安装包 | per-user 安装（免管理员），开始菜单/桌面快捷方式，右键「打开方式」注册（可选 .txt/.log/.md 默认关联）；未签名会触发 SmartScreen 提示 |
-| macOS arm64 | `txtlens-<版本>-macos-arm64.tar.gz` | `TxtLens.app`（Contents/MacOS/TxtLens + Info.plist） | 未签名未公证，他人机器上会被 Gatekeeper 拦截；Intel Mac 需另加 x86_64 构建或 universal binary |
+| macOS arm64 | `txtlens-<版本>-macos-arm64.tar.gz` | GPUI 版 `TxtLens.app`（Contents/MacOS/TxtLens + Info.plist） | 未签名未公证，他人机器上会被 Gatekeeper 拦截；Intel Mac 需另加 x86_64 构建或 universal binary；尚无 .icns 图标与文件关联（Finder 双击打开未接） |
+| macOS arm64 | `txtlens-<版本>-macos-arm64-egui-legacy.tar.gz` | egui 版 `TxtLens-egui-legacy.app` | GPUI 真机验证前的对照/回退包，验证通过后可去掉 |
 | Linux x64 | `txtlens-<版本>-linux-x64.tar.gz` | `TxtLens/TxtLens` | 依赖系统 X11/Wayland 与 OpenGL 库；后续可考虑 AppImage |
 
 版本号：标签构建用标签名（如 `v0.1.0`），手动构建用 `manual-<短SHA>`，
@@ -110,8 +113,8 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
 - 三个 crate（`txtlens-core`/`txtlens-gpui`/`txtlens-app`）`Cargo.toml` 的
   `version` 与标签保持一致，发布前由负责人统一 bump 并更新 CHANGELOG（待建）。
 - 0.x 阶段允许破坏性变更，但要在 Release 说明里写清。
-- macOS Info.plist 中的 `CFBundleShortVersionString` 目前在 release.yml 里
-  写死为 0.1.0，bump 版本时需同步改（后续可改为从 Cargo.toml 读取注入）。
+- macOS Info.plist 中的 `CFBundleShortVersionString`/`CFBundleVersion`
+  由 release.yml 从 `crates/txtlens-gpui/Cargo.toml` 读取注入。
 
 ## 发布前待办（需发起人账号/决策）
 
@@ -153,7 +156,7 @@ SmartScreen 会拦截，选「更多信息 → 仍要运行」即可；正式分
 ```powershell
 makensis /INPUTCHARSET UTF8 packaging\windows\txtlens.nsi
 # 覆盖版本/源 exe（脚本为 UTF-8 无 BOM，必须带 /INPUTCHARSET UTF8）：
-makensis /INPUTCHARSET UTF8 /DAPP_VERSION=0.4.1 /DSOURCE_EXE=C:\path\txtlens-gpui.exe packaging\windows\txtlens.nsi
+makensis /INPUTCHARSET UTF8 /DAPP_VERSION=0.5.0 /DSOURCE_EXE=C:\path\txtlens-gpui.exe packaging\windows\txtlens.nsi
 # 产物：packaging\windows\output\TxtLens-Setup-<版本>.exe
 ```
 

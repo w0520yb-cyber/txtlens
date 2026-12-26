@@ -30,7 +30,7 @@
 
 | プラットフォーム | ダウンロード |
 |---|---|
-| **Windows**（インストーラー、ユーザー単位、管理者権限不要） | **[TxtLens-Setup-0.4.1.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.4.1.exe)** |
+| **Windows**（インストーラー、ユーザー単位、管理者権限不要） | **[TxtLens-Setup-0.5.0.exe](https://tool.hiwenhua.cn/bigpad/TxtLens-Setup-0.5.0.exe)** |
 | 全プラットフォーム / 他のバージョン | [GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases) |
 
 > Windows インストーラーはまだコード署名されていないため、初回実行時に

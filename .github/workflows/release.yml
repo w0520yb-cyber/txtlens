@@ -66,8 +66,11 @@ jobs:
             echo "version=manual-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
           fi
 
-      # Windows 正式版自 0.4.0 起用 GPUI（txtlens-gpui）；macOS/Linux 在
-      # GPUI 真机验证前继续用 legacy egui 版（txtlens-app）。
+      # Windows 正式版自 0.4.0 起用 GPUI（txtlens-gpui）；macOS 自本次起
+      # 主产物切 GPUI（.app），同时保留 egui legacy 包作对照/回退——GPUI
+      # 尚未在真机 Mac 验证（字体回退、rfd 对话框线程、原生菜单等风险
+      # 见 docs/PACKAGING.md），出问题时用户可直接换 legacy 包。Linux
+      # 继续用 legacy egui 版（txtlens-app）。
       # GPUI 的 D3D11 着色器构建需要 Windows SDK 的 HLSL 编译器 fxc.exe：
       # windows-latest runner 自带 Windows SDK，下一步定位 fxc.exe 并写入
       # GPUI_FXC_PATH，gpui 构建脚本据此调用（本地无 SDK 时同样用该变量
@@ -82,11 +85,12 @@ jobs:
           "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "GPUI_FXC_PATH=$($fxc.FullName)"
 
-      - name: Build release binary (Windows, GPUI)
-        if: runner.os == 'Windows'
+      - name: Build release binary (Windows/macOS, GPUI)
+        if: runner.os != 'Linux'
         run: cargo build --release -p txtlens-gpui
 
-      - name: Build release binary (macOS/Linux, legacy egui)
+      # macOS 额外构建 egui legacy 版作对照/回退产物；Linux 主产物即 egui。
+      - name: Build release binary (macOS legacy egui / Linux egui)
         if: runner.os != 'Windows'
         run: cargo build --release -p txtlens-app
 
@@ -119,17 +123,26 @@ jobs:
           Copy-Item packaging\windows\output\TxtLens-Setup-*.exe dist\
 
       # ---- macOS：未签名 .app 结构，打 tar.gz ----
+      # 主产物为 GPUI 版（txtlens-gpui）；另打 egui legacy 对照包
+      # （-egui-legacy 后缀，bundle 名 TxtLens-egui-legacy.app 避免解压
+      # 撞名），GPUI 真机验证通过后再考虑去掉。
       # TODO(发布前/发起人)：codesign 签名 + notarytool 公证 + stapler 装订，
       # 需 Apple Developer 账号与证书；未公证的 .app 在他人机器上会被 Gatekeeper 拦截。
       # 后续可再做 .dmg。步骤说明见 docs/PACKAGING.md。
-      - name: Package (macOS .app tar.gz)
+      # 注意：尚无 .icns 图标与 CFBundleDocumentTypes（Finder 双击/打开
+      # 方式未接 Apple Events），.app 显示默认图标、不能靠文件关联打开。
+      - name: Package (macOS .app tar.gz, GPUI + egui legacy)
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          APP="dist/TxtLens.app"
-          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
-          cp target/release/txtlens-app "${APP}/Contents/MacOS/TxtLens"
-          cat > "${APP}/Contents/Info.plist" <<'PLIST'
+          # Info.plist 版本取 crate 版本（与标签一致性由发布流程保证），
+          # 不再写死 0.1.0。
+          APP_VERSION="$(grep -m1 '^version' crates/txtlens-gpui/Cargo.toml | cut -d'"' -f2)"
+          make_app() {
+            local app="$1" bin="$2"
+            mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+            cp "${bin}" "${app}/Contents/MacOS/TxtLens"
+            cat > "${app}/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -139,14 +152,19 @@ jobs:
             <key>CFBundleExecutable</key><string>TxtLens</string>
             <key>CFBundleIdentifier</key><string>com.example.txtlens</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
+            <key>CFBundleVersion</key><string>${APP_VERSION}</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
           PLIST
+          }
+          make_app "dist/TxtLens.app" target/release/txtlens-gpui
           tar -czf "dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.tar.gz" -C dist TxtLens.app
+          make_app "dist/TxtLens-egui-legacy.app" target/release/txtlens-app
+          tar -czf "dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}-egui-legacy.tar.gz" -C dist TxtLens-egui-legacy.app
+          ls -lh dist/
 
       # ---- Linux：tar.gz，内含 TxtLens 二进制 ----
       - name: Package (Linux tar.gz)
@@ -163,5 +181,6 @@ jobs:
           name: txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}
           path: |
             dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}.${{ matrix.archive_ext }}
+            dist/txtlens-${{ steps.version.outputs.version }}-${{ matrix.label }}-egui-legacy.tar.gz
             dist/TxtLens-Setup-*.exe
           if-no-files-found: error

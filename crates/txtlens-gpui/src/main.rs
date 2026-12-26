@@ -34,9 +34,11 @@ mod prefs;
 #[allow(dead_code)]
 mod update;
 
+#[cfg(target_os = "macos")]
+use gpui::PathPromptOptions;
 use gpui_platform::application;
 use keybind::Action as KbAction;
-use txtlens_core::{Document, SearchHit};
+use txtlens_core::{Document, SaveEncoding, SearchHit};
 
 /// Menu open/close state machine: clicking the open menu closes it,
 /// clicking another menu switches to it.
@@ -46,6 +48,45 @@ fn toggle_menu(current: Option<usize>, clicked: usize) -> Option<usize> {
     } else {
         Some(clicked)
     }
+}
+
+/// Platform UI font. macOS: `.SystemUIFont` resolves to SF Pro (CoreText
+/// falls back to PingFang SC for CJK); Windows: Segoe UI (DirectWrite
+/// falls back to Microsoft YaHei); Linux: DejaVu Sans.
+fn ui_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ".SystemUIFont"
+    } else if cfg!(target_os = "windows") {
+        "Segoe UI"
+    } else {
+        "DejaVu Sans"
+    }
+}
+
+/// Platform monospace font (editor/gutter). macOS: SF Mono (Menlo/PingFang
+/// SC via CoreText fallback); Windows: Cascadia Mono; Linux: DejaVu Sans Mono.
+fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "SF Mono"
+    } else if cfg!(target_os = "windows") {
+        "Cascadia Mono"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// Primary modifier name for shortcut hints: Cmd on macOS, Ctrl elsewhere.
+fn mod_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
+
+/// Shortcut hint like `Ctrl+X` / `Cmd+X` for the current platform.
+fn shortcut_hint(keys: &str) -> String {
+    format!("{}+{keys}", mod_key())
 }
 
 /// What a single Esc press should do, highest priority first.
@@ -344,6 +385,8 @@ struct Editor {
     recent: Vec<prefs::RecentEntry>,
     menu_open: Option<usize>,
     confirm_close: Option<usize>,
+    /// Quit requested while dirty tabs remain; quit once they are resolved.
+    quit_pending: bool,
     replace_open: bool,
     replace_query: String,
     find_focus_replace: bool,
@@ -584,6 +627,30 @@ impl Editor {
         self.md_preview = false;
         cx.notify();
     }
+    /// Index of the first tab with unsaved changes, if any. The active
+    /// tab's live document is in `self.doc`; other tabs keep theirs.
+    fn first_dirty_tab(&self) -> Option<usize> {
+        (0..self.tabs.len()).find(|&i| {
+            if i == self.active {
+                self.doc.as_ref().is_some_and(|d| d.is_dirty())
+            } else {
+                self.tabs[i].dirty()
+            }
+        })
+    }
+
+    /// Ctrl+Q / Cmd+Q: quit, but route dirty tabs through the same
+    /// unsaved-changes confirmation as closing a tab.
+    fn quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.first_dirty_tab() {
+            None => cx.quit(),
+            Some(idx) => {
+                self.quit_pending = true;
+                self.request_close_tab(idx, cx);
+            }
+        }
+    }
+
     fn request_close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         let dirty = if idx == self.active {
             self.doc.as_ref().is_some_and(|d| d.is_dirty())
@@ -627,6 +694,12 @@ impl Editor {
             self.tabs.remove(idx);
             if idx < self.active {
                 self.active -= 1;
+            }
+        }
+        if self.quit_pending {
+            match self.first_dirty_tab() {
+                Some(next) => self.request_close_tab(next, cx),
+                None => cx.quit(),
             }
         }
         cx.notify();
@@ -943,7 +1016,7 @@ impl Editor {
 
     fn save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
         if self.path.is_none() && self.doc.is_some() {
-            self.save_as_dialog(cx);
+            self.save_as_dialog(None, cx);
             return;
         }
         if let Some(doc) = &mut self.doc {
@@ -955,6 +1028,26 @@ impl Editor {
         cx.notify();
     }
 
+    fn on_open_dialog_result(
+        &mut self,
+        result: Result<Option<PathBuf>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialog_open = false;
+        match result {
+            Ok(Some(path)) => self.open_path(path, cx),
+            Ok(None) => {
+                self.status_msg = String::new();
+                cx.notify();
+            }
+            Err(e) => {
+                log_line(&format!("open dialog failed: {e}"));
+                self.status_msg = format!("打开失败：{e}");
+                cx.notify();
+            }
+        }
+    }
+
     fn open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open {
             return;
@@ -962,49 +1055,63 @@ impl Editor {
         self.dialog_open = true;
         self.status_msg = "正在打开文件选择…".into();
         cx.notify();
-        // The native dialog must NOT run synchronously inside a GPUI action
-        // callback: on Windows rfd's modal IFileDialog pumps messages, which
-        // re-enters GPUI while this entity is mutably borrowed (panic/abort),
-        // and its CoInitializeEx/CoUninitialize pair unbalances the COM state
-        // GPUI set up on the UI thread. Run it on a dedicated thread (fresh
-        // STA) and hand the path back over a channel.
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| rfd::FileDialog::new().pick_file())
-                .map_err(|_| "文件对话框内部错误".to_string());
-            let _ = tx.send(result);
-        });
-        cx.spawn(async move |this, cx| {
-            let result = loop {
-                match rx.try_recv() {
-                    Ok(result) => break result,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(50))
-                            .await;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        break Err("文件对话框线程异常退出".to_string());
-                    }
-                }
-            };
-            let _ = this.update(cx, |this: &mut Editor, cx| {
-                this.dialog_open = false;
-                match result {
-                    Ok(Some(path)) => this.open_path(path, cx),
-                    Ok(None) => {
-                        this.status_msg = String::new();
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        log_line(&format!("open dialog failed: {e}"));
-                        this.status_msg = format!("打开失败：{e}");
-                        cx.notify();
-                    }
-                }
+        // macOS: AppKit panels must run on the main thread; rfd on a spawned
+        // thread can hang/crash there. GPUI's prompt runs the native panel
+        // on the main thread and relays the result asynchronously.
+        #[cfg(target_os = "macos")]
+        {
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("打开文件".into()),
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                let result = match rx.await {
+                    Ok(Ok(paths)) => Ok(paths.and_then(|mut v| v.drain(..).next())),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("文件对话框异常退出".to_string()),
+                };
+                let _ = this.update(cx, |this: &mut Editor, cx| {
+                    this.on_open_dialog_result(result, cx)
+                });
+            })
+            .detach();
+        }
+        // Windows/Linux: the native dialog must NOT run synchronously inside
+        // a GPUI action callback: on Windows rfd's modal IFileDialog pumps
+        // messages, which re-enters GPUI while this entity is mutably
+        // borrowed (panic/abort), and its CoInitializeEx/CoUninitialize pair
+        // unbalances the COM state GPUI set up on the UI thread. Run it on a
+        // dedicated thread (fresh STA) and hand the path back over a channel.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(|| rfd::FileDialog::new().pick_file())
+                    .map_err(|_| "文件对话框内部错误".to_string());
+                let _ = tx.send(result);
+            });
+            cx.spawn(async move |this, cx| {
+                let result = loop {
+                    match rx.try_recv() {
+                        Ok(result) => break result,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(50))
+                                .await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            break Err("文件对话框线程异常退出".to_string());
+                        }
+                    }
+                };
+                let _ = this.update(cx, |this: &mut Editor, cx| {
+                    this.on_open_dialog_result(result, cx)
+                });
+            })
+            .detach();
+        }
     }
 
     fn undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1068,6 +1175,7 @@ impl Editor {
                 self.about_open = false;
                 self.update_open = false;
                 self.confirm_close = None;
+                self.quit_pending = false;
                 cx.notify();
             }
             EscapeOutcome::CloseMenu => {
@@ -1127,71 +1235,107 @@ impl Editor {
         self.find_step(-1, window, cx);
     }
 
-    fn save_as_dialog(&mut self, cx: &mut Context<Self>) {
+    /// 另存为；`encoding` 为 Some 时按目标编码转码保存（编码转换）。
+    fn on_save_as_result(
+        &mut self,
+        result: Result<Option<PathBuf>, String>,
+        encoding: Option<SaveEncoding>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialog_open = false;
+        match result {
+            Ok(Some(path)) => {
+                let saved = self.doc.as_ref().map(|d| match encoding {
+                    Some(enc) => d.save_as_with_encoding(&path, enc),
+                    None => d.save_as(&path),
+                });
+                match saved {
+                    Some(Ok(())) => {
+                        // Reopen so mmap/path point at the real file.
+                        match Document::open(&path) {
+                            Ok(doc) => {
+                                self.doc = Some(doc);
+                            }
+                            Err(e) => self.status_msg = format!("保存后重开失败：{e}"),
+                        }
+                        self.path = Some(path.clone());
+                        self.untitled = None;
+                        self.record_recent(path.clone());
+                        if Self::is_markdown_path(&path) {
+                            self.md_preview = true;
+                            self.rebuild_md();
+                        }
+                        self.status_msg = match encoding {
+                            Some(enc) => format!("已保存（{}）", enc.name()),
+                            None => "已保存".into(),
+                        };
+                        if self.confirm_close.is_some() {
+                            let idx = self.active;
+                            self.close_tab_now(idx, cx);
+                        }
+                    }
+                    Some(Err(e)) => self.status_msg = format!("保存失败：{e}"),
+                    None => {}
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.status_msg = format!("保存失败：{e}"),
+        }
+        cx.notify();
+    }
+
+    fn save_as_dialog(&mut self, encoding: Option<SaveEncoding>, cx: &mut Context<Self>) {
         if self.dialog_open {
             return;
         }
         self.dialog_open = true;
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| {
-                rfd::FileDialog::new()
-                    .set_file_name("未命名.txt")
-                    .save_file()
+        // macOS: main-thread native panel via GPUI (see `open`).
+        #[cfg(target_os = "macos")]
+        {
+            let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let rx = cx.prompt_for_new_path(&dir, Some("未命名.txt"));
+            cx.spawn(async move |this, cx| {
+                let result = match rx.await {
+                    Ok(Ok(path)) => Ok(path),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("文件对话框异常退出".to_string()),
+                };
+                let _ = this.update(cx, |this: &mut Editor, cx| {
+                    this.on_save_as_result(result, encoding, cx)
+                });
             })
-            .map_err(|_| "文件对话框内部错误".to_string());
-            let _ = tx.send(result);
-        });
-        cx.spawn(async move |this, cx| {
-            let result = loop {
-                match rx.try_recv() {
-                    Ok(r) => break r,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(50))
-                            .await;
-                    }
-                    Err(_) => break Err("文件对话框线程异常退出".to_string()),
-                }
-            };
-            let _ = this.update(cx, |this: &mut Editor, cx| {
-                this.dialog_open = false;
-                match result {
-                    Ok(Some(path)) => {
-                        let saved = this.doc.as_ref().map(|d| d.save_as(&path));
-                        match saved {
-                            Some(Ok(())) => {
-                                // Reopen so mmap/path point at the real file.
-                                match Document::open(&path) {
-                                    Ok(doc) => {
-                                        this.doc = Some(doc);
-                                    }
-                                    Err(e) => this.status_msg = format!("保存后重开失败：{e}"),
-                                }
-                                this.path = Some(path.clone());
-                                this.untitled = None;
-                                this.record_recent(path.clone());
-                                if Self::is_markdown_path(&path) {
-                                    this.md_preview = true;
-                                    this.rebuild_md();
-                                }
-                                this.status_msg = "已保存".into();
-                                if this.confirm_close.is_some() {
-                                    let idx = this.active;
-                                    this.close_tab_now(idx, cx);
-                                }
-                            }
-                            Some(Err(e)) => this.status_msg = format!("保存失败：{e}"),
-                            None => {}
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => this.status_msg = format!("保存失败：{e}"),
-                }
-                cx.notify();
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Option<PathBuf>, String>>();
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    rfd::FileDialog::new()
+                        .set_file_name("未命名.txt")
+                        .save_file()
+                })
+                .map_err(|_| "文件对话框内部错误".to_string());
+                let _ = tx.send(result);
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                let result = loop {
+                    match rx.try_recv() {
+                        Ok(r) => break r,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(50))
+                                .await;
+                        }
+                        Err(_) => break Err("文件对话框线程异常退出".to_string()),
+                    }
+                };
+                let _ = this.update(cx, |this: &mut Editor, cx| {
+                    this.on_save_as_result(result, encoding, cx)
+                });
+            })
+            .detach();
+        }
     }
 
     fn selected_text(&self) -> String {
@@ -2005,7 +2149,10 @@ impl Editor {
             "new_tab" => self.new_tab(cx),
             "open" => self.open(&Open, window, cx),
             "save" => self.save(&Save, window, cx),
-            "save_as" => self.save_as_dialog(cx),
+            "save_as" => self.save_as_dialog(None, cx),
+            "save_as_utf8" => self.save_as_dialog(Some(SaveEncoding::Utf8), cx),
+            "save_as_gb18030" => self.save_as_dialog(Some(SaveEncoding::Gb18030), cx),
+            "save_as_utf16le" => self.save_as_dialog(Some(SaveEncoding::Utf16Le), cx),
             "close_tab" => {
                 let i = self.active;
                 self.request_close_tab(i, cx);
@@ -2179,7 +2326,7 @@ impl Editor {
             .items_center()
             .justify_center()
             .bg(rgb(pal.bg))
-            .font_family("Segoe UI")
+            .font_family(ui_font())
             .child(img(icon).w(px(72.)).h(px(72.)).rounded(px(16.)))
             .child(
                 div()
@@ -2215,7 +2362,7 @@ impl Editor {
                             this.open(&Open, window, cx);
                         }),
                     )
-                    .child("打开文件  Ctrl+O"),
+                    .child(format!("打开文件  {}", shortcut_hint("O"))),
             )
             .child(
                 div()
@@ -2237,7 +2384,7 @@ impl Editor {
                             this.new_tab(cx);
                         }),
                     )
-                    .child("新建文件  Ctrl+N"),
+                    .child(format!("新建文件  {}", shortcut_hint("N"))),
             )
             .when(!recent_items.is_empty(), |d| {
                 d.child(
@@ -2305,7 +2452,11 @@ impl Editor {
                     .pt(px(20.))
                     .text_size(px(12.))
                     .text_color(rgb(pal.tertiary))
-                    .child("Ctrl+F 查找 · Ctrl+Shift+V Markdown 预览 · 拖放文件到窗口打开"),
+                    .child(format!(
+                        "{} 查找 · {} Markdown 预览 · 拖放文件到窗口打开",
+                        shortcut_hint("F"),
+                        shortcut_hint("Shift+V")
+                    )),
             )
     }
 
@@ -2327,7 +2478,7 @@ impl Editor {
             .flex_1()
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
-            .font_family("Cascadia Mono")
+            .font_family(mono_font())
             .text_size(px(fs))
             .line_height(px(lh))
             .text_color(rgb(pal.text))
@@ -2469,7 +2620,7 @@ impl Editor {
             .border_1()
             .border_color(rgb(pal.border))
             .shadow_lg()
-            .font_family("Segoe UI")
+            .font_family(ui_font())
             .child(
                 div()
                     .flex()
@@ -2623,7 +2774,7 @@ impl Editor {
             .items_center()
             .justify_center()
             .bg(gpui::rgba(0x00000040))
-            .font_family("Segoe UI")
+            .font_family(ui_font())
             .child(
                 div()
                     .w(px(width))
@@ -2671,6 +2822,7 @@ impl Editor {
                         .border_color(rgb(pal.border))
                         .child(self.dialog_btn("取消", pal, false, cx, |this, _w, cx| {
                             this.confirm_close = None;
+                            this.quit_pending = false;
                             cx.notify();
                         }))
                         .child(self.dialog_btn("放弃修改", pal, false, cx, |this, _w, cx| {
@@ -2684,7 +2836,7 @@ impl Editor {
                             cx,
                             |this, window, cx| {
                                 if this.path.is_none() {
-                                    this.save_as_dialog(cx);
+                                    this.save_as_dialog(None, cx);
                                 } else {
                                     this.save(&Save, window, cx);
                                     if !this.doc.as_ref().is_some_and(|d| d.is_dirty()) {
@@ -2822,7 +2974,7 @@ impl Editor {
                             .py(px(4.))
                             .rounded(px(6.))
                             .bg(rgb(pal.input_bg))
-                            .font_family("Cascadia Mono")
+                            .font_family(mono_font())
                             .text_size(px(12.))
                             .text_color(rgb(if recording { pal.accent } else { pal.secondary }))
                             .child(if recording {
@@ -3113,7 +3265,7 @@ impl Editor {
                             .p(px(16.))
                             .rounded(px(8.))
                             .bg(rgb(pal.code_bg))
-                            .font_family("Cascadia Mono")
+                            .font_family(mono_font())
                             .text_size(px(13.5))
                             .line_height(px(13.5 * 1.5))
                             .text_color(rgb(pal.text))
@@ -3209,7 +3361,7 @@ impl Editor {
             .flex_1()
             .overflow_hidden()
             .bg(rgb(pal.bg))
-            .font_family("Segoe UI")
+            .font_family(ui_font())
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _w, cx| {
                 let dy = match event.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
@@ -3255,7 +3407,7 @@ impl Editor {
                             this.toggle_markdown(&ToggleMarkdown, window, cx);
                         }),
                     )
-                    .child("✎ 编辑  Ctrl+Shift+V"),
+                    .child(format!("✎ 编辑  {}", shortcut_hint("Shift+V"))),
             )
     }
 }
@@ -3468,6 +3620,9 @@ impl Render for Editor {
                     ("打开文件…".into(), hint(KbAction::Open), "open"),
                     ("保存".into(), hint(KbAction::Save), "save"),
                     ("另存为…".into(), String::new(), "save_as"),
+                    ("另存为 UTF-8…".into(), String::new(), "save_as_utf8"),
+                    ("另存为 GB18030…".into(), String::new(), "save_as_gb18030"),
+                    ("另存为 UTF-16LE…".into(), String::new(), "save_as_utf16le"),
                     ("关闭标签".into(), hint(KbAction::CloseTab), "close_tab"),
                 ],
             ),
@@ -3476,9 +3631,9 @@ impl Render for Editor {
                 vec![
                     ("撤销".into(), hint(KbAction::Undo), "undo"),
                     ("重做".into(), hint(KbAction::Redo), "redo"),
-                    ("剪切".into(), "Ctrl+X".into(), "cut"),
-                    ("复制".into(), "Ctrl+C".into(), "copy"),
-                    ("粘贴".into(), "Ctrl+V".into(), "paste"),
+                    ("剪切".into(), shortcut_hint("X"), "cut"),
+                    ("复制".into(), shortcut_hint("C"), "copy"),
+                    ("粘贴".into(), shortcut_hint("V"), "paste"),
                     ("全选".into(), hint(KbAction::SelectAll), "select_all"),
                     ("查找".into(), hint(KbAction::Find), "find"),
                     ("查找替换".into(), hint(KbAction::Replace), "replace"),
@@ -3585,6 +3740,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_prev))
             .on_action(cx.listener(Self::escape))
+            .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::select_all))
@@ -3621,7 +3777,7 @@ impl Render for Editor {
             .child(
                 div().relative().flex().flex_row().items_center().h(px(30.)).px(px(6.))
                     .bg(rgb(pal.chrome)).border_b_1().border_color(rgb(pal.border))
-                    .font_family("Segoe UI")
+                    .font_family(ui_font())
                     .children(menus.into_iter().enumerate().map(|(mi, (title, items))| {
                         div().relative()
                             .child(
@@ -3660,7 +3816,7 @@ impl Render for Editor {
             .child(
                 div().flex().flex_row().items_center().h(px(32.)).px(px(8.)).gap(px(4.))
                     .bg(rgb(pal.chrome)).border_b_1().border_color(rgb(pal.border))
-                    .font_family("Segoe UI").overflow_hidden()
+                    .font_family(ui_font()).overflow_hidden()
                     .children(tab_items.into_iter().enumerate().map(|(i, (label, tab_dirty))| {
                         div().flex().flex_row().items_center().gap(px(6.))
                             .px(px(12.)).py(px(4.)).rounded(px(8.))
@@ -3710,11 +3866,11 @@ impl Render for Editor {
             .child(
                 div().flex().flex_row().items_center().h(px(24.)).px(px(12.))
                     .bg(rgb(pal.chrome)).border_t_1().border_color(rgb(pal.border))
-                    .font_family("Segoe UI").text_size(px(12.)).text_color(rgb(pal.secondary))
+                    .font_family(ui_font()).text_size(px(12.)).text_color(rgb(pal.secondary))
                     .child(if self.marked.is_some() {
                         "输入法组字中…".to_string()
                     } else if self.md_preview {
-                        "👁 Markdown 预览 · Ctrl+Shift+V 回编辑".to_string()
+                        format!("👁 Markdown 预览 · {} 回编辑", shortcut_hint("Shift+V"))
                     } else if dirty {
                         "● 未保存".to_string()
                     } else {
@@ -3775,8 +3931,8 @@ fn main() {
             KeyBinding::new("ctrl-v", Paste, None),
             KeyBinding::new("cmd-v", Paste, None),
             KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("cmd-q", Quit, None),
         ]);
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         let opened = cx.open_window(
@@ -3827,6 +3983,7 @@ fn main() {
                         recent: prefs::load_recent(),
                         menu_open: None,
                         confirm_close: None,
+                        quit_pending: false,
                         replace_open: false,
                         replace_query: String::new(),
                         find_focus_replace: false,
@@ -3955,7 +4112,30 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_outcome, next_drag_mode, toggle_menu, DragMode, EscapeOutcome};
+    use super::{
+        escape_outcome, mod_key, mono_font, next_drag_mode, shortcut_hint, toggle_menu, ui_font,
+        DragMode, EscapeOutcome,
+    };
+
+    #[test]
+    fn platform_fonts_and_mod_key() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(ui_font(), ".SystemUIFont");
+            assert_eq!(mono_font(), "SF Mono");
+            assert_eq!(mod_key(), "Cmd");
+            assert_eq!(shortcut_hint("X"), "Cmd+X");
+            assert_eq!(shortcut_hint("Shift+V"), "Cmd+Shift+V");
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(ui_font(), "Segoe UI");
+            assert_eq!(mono_font(), "Cascadia Mono");
+            assert_eq!(mod_key(), "Ctrl");
+            assert_eq!(shortcut_hint("X"), "Ctrl+X");
+        } else {
+            assert_eq!(ui_font(), "DejaVu Sans");
+            assert_eq!(mono_font(), "DejaVu Sans Mono");
+            assert_eq!(shortcut_hint("V"), "Ctrl+V");
+        }
+    }
 
     #[test]
     fn escape_cancels_recording_before_closing_dialog() {
