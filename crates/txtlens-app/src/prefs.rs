@@ -252,12 +252,21 @@ mod tests {
         assert_eq!(back.dark, Some(true));
         assert_eq!(back.font_size, 16.0);
         assert!(!back.show_line_numbers);
+        // 显示形式随平台：macOS 为 Cmd、其余为 Ctrl；序列化恒为 Ctrl。
+        let cmd = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
         assert_eq!(
             back.keybindings.primary_display(Action::Find),
-            "Ctrl+Shift+F"
+            format!("{cmd}+Shift+F")
         );
         // 未改动的动作保持默认。
-        assert_eq!(back.keybindings.primary_display(Action::Open), "Ctrl+O");
+        assert_eq!(
+            back.keybindings.primary_display(Action::Open),
+            format!("{cmd}+O")
+        );
     }
 
     #[test]

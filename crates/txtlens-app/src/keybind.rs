@@ -546,7 +546,11 @@ mod tests {
             kb.set_binding(Action::Save, ctrl_f, false),
             Err(Action::Find)
         );
-        assert_eq!(kb.primary_display(Action::Save), "Ctrl+S");
+        // macOS 显示 Cmd、其余显示 Ctrl（与 GPUI 版同一约定）。
+        assert_eq!(
+            kb.primary_display(Action::Save),
+            Binding::parse("Ctrl+S").unwrap().display()
+        );
         // 覆盖：保存拿到 Ctrl+F，查找被解绑。
         kb.set_binding(Action::Save, ctrl_f, true).unwrap();
         assert_eq!(kb.action_for(ctrl_f), Some(Action::Save));
