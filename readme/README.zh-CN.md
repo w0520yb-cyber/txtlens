@@ -26,6 +26,8 @@
   <img src="https://img.shields.io/badge/Rust-stable-orange.svg" alt="Rust stable">
 </p>
 
+![TxtLens — 大日志 + 查找弹窗](../docs/assets/screenshot-log.png)
+
 ## 下载
 
 | 平台 | 下载地址 |
@@ -47,6 +49,13 @@ TxtLens 把分段藏在内部：文件用 mmap 映射而不是全量加载，只
 看得见的行，编辑走 piece table。无论文件是 2 KB 还是 2 GB，打开的都是
 一篇连续、可编辑的文档。
 
+|  | Windows 记事本 | 分段查看器 | TxtLens |
+|---|---|---|---|
+| 打开几百 MB 日志 | 卡死 / 极慢 | 能打开，但切成一段段 | 能打开，一篇连续文档 |
+| 编辑整个文件 | 小文件可以 | 只读分段，不能改 | 可以，piece table 编辑 |
+| GBK / GB18030 编码 | 经常乱码 | 看工具 | 自动识别，按原编码保存 |
+| 大文件查找 | 慢，全量加载 | 只能逐段找 | 后台字节搜索，k/N 跳转 |
+
 ## 功能
 
 - **大文件秒开**——mmap + 稀疏行索引（每 1024 行一个检查点），没有
@@ -55,16 +64,19 @@ TxtLens 把分段藏在内部：文件用 mmap 映射而不是全量加载，只
 - **真正可编辑**——piece table 编辑、撤销/重做、选区与剪贴板、中文
   IME 组字、原子保存（临时文件 + 重命名，Windows 下先解除映射）。
 - **编码不乱**——自动识别 UTF-8、UTF-16LE/BE、GB18030（含 GBK），
-  按原编码保存不转码，专治中文文本文件乱码。
+  按原编码保存不转码；需要转码时另存为可选 UTF-8、GB18030 或
+  UTF-16LE。专治中文文本文件乱码。
 - **查找快**——`Ctrl+F` 弹窗、后台字节级搜索（带进度、可取消）、
   命中高亮与 k/N 跳转。
 - **多标签页**——打开文件新开标签不替换当前文件；同文件去重、未保存
   圆点、关闭确认，`Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`，可新建空标签
   另存为。
-- **SQL 语法高亮**——`.sql`/`.ddl`/`.dml` 文件关键字/字符串/数字/注释着色（只扫可见行，大文件不卡），右键打开方式可选 TxtLens。
-- **Markdown 预览**——`.md` 文件自动进入渲染预览（`Ctrl+Shift+V`
-  切回编辑）：标题、列表、引用、代码块、表格、链接；超大文件自动
-  停留在编辑模式。
+- **语法高亮**——SQL、JSON、XML、YAML、Rust、Python 六种语言关键字/
+  字符串/数字/注释着色（只扫可见行，大文件不卡）。
+- **Markdown 编辑/分屏/预览**——`.md` 文件自动进入渲染预览，标签栏
+  右上角有 IDEA 式模式切换：编辑、分屏（左边改、右边实时预览，滚动
+  同步）、预览，`Ctrl+Shift+V` 循环切换。标题、列表、引用、代码块、
+  表格、链接都能渲染；超大文件自动停留在编辑模式。
 - **原生锐利文字（GPUI，0.4.0 起）**——Windows 版用 GPUI + 系统字体
   引擎渲染（Windows DirectWrite、macOS CoreText，与记事本同一引擎），
   不再发虚发粗，中文 IME 组字候选框跟随光标。
@@ -75,13 +87,13 @@ TxtLens 把分段藏在内部：文件用 mmap 映射而不是全量加载，只
   深色、字号、行号开关重启保留。
 - **苹果风格界面**——弱分隔线、胶囊标签、卡片弹窗、深色跟随系统、
   空状态页有「打开 / 新建」入口。没有示例数据，没有杂物。
-- **Windows 集成**——注册到 22 种文本扩展名的右键「打开方式」，不抢
+- **Windows 集成**——注册到 25 种文本扩展名的右键「打开方式」，不抢
   默认程序；应用内检查更新，显示版本号与更新内容并下载安装包（绝不
   静默安装）。
-- **跨平台**——一份 Rust 代码，Windows、macOS、Linux 通吃。
+- **跨平台**——一份 Rust 代码：Windows 是 GPUI 正式版，macOS 有 GPUI
+  实验包，Linux 目前是 egui 版。
 
-刻意的非目标：语法高亮、插件、项目树、设置中心、云同步。简单本身就是
-目的。
+刻意的非目标：插件、项目树、设置中心、云同步。简单本身就是目的。
 
 ## 性能
 
@@ -105,8 +117,6 @@ python3 scripts/bench.py samples/big.log
 
 ## 截图
 
-![TxtLens — huge log with find popup](../docs/assets/screenshot-log.png)
-
 ![TxtLens — Markdown preview](../docs/assets/screenshot-markdown.png)
 
 ![TxtLens — empty state](../docs/assets/screenshot-empty.png)
@@ -126,7 +136,7 @@ python3 scripts/bench.py samples/big.log
 | `Ctrl+Shift+T` | 日志尾随开关 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 全选 / 复制 / 剪切 / 粘贴 |
-| `Ctrl+Shift+V` | 切换 Markdown 预览 |
+| `Ctrl+Shift+V` | 循环切换 Markdown 编辑/分屏/预览 |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 重置字号 |
 
 macOS 上把 `Ctrl` 换成 `Cmd`。全部快捷键可在帮助→快捷键里自定义。
@@ -153,11 +163,11 @@ Windows 上 GPUI 的着色器构建需要 Windows SDK 的 HLSL 编译器
 crates/
   txtlens-core/   # mmap 文档、编码探测、稀疏行索引、
                   # piece table 编辑、字节级搜索——零平台代码
-  txtlens-gpui/   # GPUI 界面（0.4.0 起正式版）：原生 DirectWrite/
-                  # CoreText 文字、虚拟滚动、标签页、查找弹窗、
-                  # Markdown 预览、检查更新
-  txtlens-app/    # legacy egui/eframe 界面，macOS/Linux 在 GPUI 真机
-                  # 验证前继续使用
+  txtlens-gpui/   # GPUI 界面：Windows 0.4.0 起正式版，macOS 0.5.0 起
+                  # 实验包；原生 DirectWrite/CoreText 文字、虚拟滚动、
+                  # 标签页、查找弹窗、Markdown 三模式
+  txtlens-app/    # legacy egui/eframe 界面，目前是 Linux 版，也是
+                  # macOS 在 GPUI 真机验证前的对照包
 ```
 
 核心 crate 绝不把大文件全量读成 `String`/`Vec`，位置一律是原编码下的
@@ -170,9 +180,25 @@ crates/
       ——0.4.0 已作为 Windows 正式版发布
 - [x] 空状态页最近文件
 - [x] 设置持久化（主题、字号、行号）
-- [ ] GPUI 在 macOS/Linux 真机验证后切换那两平台构建
+- [ ] GPUI 在 Mac 真机验证后由实验转正，再把 GPUI 带到 Linux
 - [ ] 百万字符单行的分段渲染
 - [ ] Windows 安装包签名 / macOS 公证
+
+## 常见问题
+
+**SmartScreen 拦截安装包怎么办？** 安装包暂未代码签名，点
+**更多信息 → 仍要运行**即可；是当前用户安装，不需要管理员权限。
+
+**GBK 文件在别的编辑器里乱码？** TxtLens 自动识别 GB18030（含 GBK）
+并按原编码保存。想转码就用另存为，选 UTF-8、GB18030 或 UTF-16LE。
+
+**大文件只能看不能改吗？** 能改。文件用 mmap 映射、编辑走 piece
+table，几百 MB 的日志也是一篇连续、可编辑的文档。
+
+**macOS 怎么装？** 到
+[GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases)
+下载 macOS 包（GPUI 实验包，另有 egui 对照包）。暂未公证，首次打开
+请右键选**打开**。
 
 ## 参与贡献
 
@@ -184,3 +210,6 @@ crates/
 ## 许可证
 
 [MIT](../LICENSE) © TxtLens Contributors
+
+如果 TxtLens 帮你躲过了一次记事本卡死，点个 ⭐ 能让更多人找到它；
+如果它在你的文件上翻车，提个 Issue 附上脱敏样本，是修得最快的办法。

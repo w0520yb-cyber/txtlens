@@ -62,7 +62,8 @@ ele 2 KB ou 2 GB.
   atômico (arquivo temporário + renomear; no Windows o mapeamento é liberado
   antes).
 - **Consciente da codificação** — detecta UTF-8, UTF-16LE/BE e GB18030
-  (incluindo GBK) e salva na codificação original sem transcodificar. Feito
+  (incluindo GBK) e salva na codificação original sem transcodificar;
+  "salvar como" também converte para UTF-8, GB18030 ou UTF-16LE. Feito
   para arquivos de texto em chinês que outros editores estragam.
 - **Busca rápida** — popup com `Ctrl+F`, busca em segundo plano em nível de
   byte com progresso e cancelamento, destaque de ocorrências e navegação
@@ -71,21 +72,26 @@ ele 2 KB ou 2 GB.
   atual; deduplicação do mesmo arquivo, ponto de não salvo, confirmação ao
   fechar, `Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`, nova aba vazia com "salvar
   como".
-- **Pré-visualização Markdown** — arquivos `.md` abrem renderizados
-  automaticamente (`Ctrl+Shift+V` volta à edição): títulos, listas,
+- **Destaque de sintaxe** — SQL, JSON, XML, YAML, Rust e Python com cores
+  para palavras-chave, strings, números e comentários (só linhas visíveis).
+- **Markdown: edição / dividido / pré-visualização** — arquivos `.md`
+  abrem renderizados automaticamente, com seletor de modo na barra de abas:
+  edição, dividido (pré-visualização ao vivo com rolagem sincronizada) ou
+  pré-visualização (`Ctrl+Shift+V` alterna entre os modos): títulos, listas,
   citações, blocos de código, tabelas e links. Arquivos enormes ficam no
   modo de edição.
 - **Interface limpa estilo Apple** — separadores finos, abas em cápsula,
   diálogos em cartão, modo escuro seguindo o sistema e uma página de estado
   vazio com acessos Abrir / Novo. Sem dados de demonstração, sem bagunça.
-- **Integração com o Windows** — registra-se em "Abrir com" para 22
+- **Integração com o Windows** — registra-se em "Abrir com" para 25
   extensões de texto sem roubar seus programas padrão; verificação de
   atualizações no app que mostra a versão e as notas e baixa o instalador
   (nunca instala em silêncio).
-- **Multiplataforma** — uma única base de código Rust para Windows, macOS e
-  Linux.
+- **Multiplataforma** — uma única base de código Rust: Windows é a versão
+  oficial GPUI, macOS tem uma versão GPUI experimental e Linux usa por
+  enquanto a versão egui.
 
-Não-objetivos deliberados: destaque de sintaxe, plugins, árvore de projeto,
+Não-objetivos deliberados: plugins, árvore de projeto,
 central de configurações, sincronização na nuvem. A simplicidade é o ponto.
 
 ## Desempenho

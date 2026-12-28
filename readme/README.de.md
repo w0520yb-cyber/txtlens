@@ -64,29 +64,36 @@ durchgehendes, bearbeitbares Dokument — ob 2 KB oder 2 GB.
   gelöst).
 - **Kodierungsbewusst** — erkennt UTF-8, UTF-16LE/BE und GB18030 (inkl. GBK)
   automatisch und speichert in der ursprünglichen Kodierung ohne
-  Transkodierung. Gebaut für chinesische Textdateien, die andere Editoren
-  verstümmeln.
+  Transkodierung; „Speichern unter“ kann auch nach UTF-8, GB18030 oder
+  UTF-16LE konvertieren. Gebaut für chinesische Textdateien, die andere
+  Editoren verstümmeln.
 - **Schnelle Suche** — `Ctrl+F`-Popup, Byte-Suche im Hintergrund mit
   Fortschritt und Abbruch, Treffer-Hervorhebung und k/N-Navigation.
 - **Mehrere Tabs** — eine Datei zu öffnen fügt einen Tab hinzu, statt den
   aktuellen zu ersetzen; Deduplizierung derselben Datei, Punkt für
   ungespeicherte Änderungen, Schließen-Bestätigung, `Ctrl+W` / `Ctrl+Tab` /
   `Ctrl+1..9`, neuer leerer Tab mit „Speichern unter“.
-- **Markdown-Vorschau** — `.md`-Dateien öffnen automatisch als gerenderte
-  Vorschau (`Ctrl+Shift+V` schaltet zurück zur Bearbeitung):
-  Überschriften, Listen, Zitate, Codeblöcke, Tabellen und Links. Übergroße
-  Dateien bleiben im Bearbeitungsmodus.
+- **Syntaxhervorhebung** — SQL, JSON, XML, YAML, Rust und Python mit
+  Farben für Schlüsselwörter, Zeichenketten, Zahlen und Kommentare (nur
+  sichtbare Zeilen).
+- **Markdown: Bearbeiten / Geteilt / Vorschau** — `.md`-Dateien öffnen
+  automatisch als gerenderte Vorschau, mit Modusumschalter in der Tab-Leiste:
+  Bearbeiten, Geteilt (Live-Vorschau mit synchronem Scrollen) oder Vorschau
+  (`Ctrl+Shift+V` wechselt durch die Modi): Überschriften, Listen, Zitate,
+  Codeblöcke, Tabellen und Links. Übergroße Dateien bleiben im
+  Bearbeitungsmodus.
 - **Klare UI im Apple-Stil** — feine Trennlinien, Kapsel-Tabs, Karten-Dialoge,
   Dunkelmodus folgt dem System, freundliche Leerzustandsseite mit
   Öffnen/Neu-Einstiegen. Keine Demodaten, kein Durcheinander.
-- **Windows-Integration** — trägt sich für 22 Text-Erweiterungen in „Öffnen
+- **Windows-Integration** — trägt sich für 25 Text-Erweiterungen in „Öffnen
   mit“ ein, ohne Ihre Standardprogramme zu stehlen; Update-Prüfung in der
   App zeigt Version und Versionshinweise und lädt den Installer herunter
   (installiert nie still).
-- **Plattformübergreifend** — eine Rust-Codebasis für Windows, macOS und
-  Linux.
+- **Plattformübergreifend** — eine Rust-Codebasis: Windows ist die
+  offizielle GPUI-Version, macOS hat eine experimentelle GPUI-Version,
+  Linux nutzt derzeit die egui-Version.
 
-Bewusste Nicht-Ziele: Syntaxhervorhebung, Plugins, Projektbaum,
+Bewusste Nicht-Ziele: Plugins, Projektbaum,
 Einstellungszentrale, Cloud-Sync. Einfachheit ist der Zweck.
 
 ## Leistung

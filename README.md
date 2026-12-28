@@ -26,6 +26,8 @@
   <img src="https://img.shields.io/badge/Rust-stable-orange.svg" alt="Rust stable">
 </p>
 
+![TxtLens — huge log with find popup](docs/assets/screenshot-log.png)
+
 ## Download
 
 | Platform | Download |
@@ -48,6 +50,13 @@ TxtLens keeps the segmentation invisible. The file is memory-mapped, not
 loaded; only the visible lines are rendered; edits go through a piece table.
 You get one continuous, editable document — whether it is 2 KB or 2 GB.
 
+|  | Windows Notepad | Segmented viewers | TxtLens |
+|---|---|---|---|
+| Opens a multi-hundred-MB log | Freezes / very slow | Yes, in chunks | Yes, one continuous document |
+| Edit the whole file | Yes (small files) | No, view-only chunks | Yes, piece-table editing |
+| GBK / GB18030 encoding | Often garbled | Varies | Auto-detected, saved back as-is |
+| Find in a huge file | Slow, loads everything | Per segment | Background byte search, k/N jump |
+
 ## Features
 
 - **Huge files open instantly** — `mmap` + a sparse line index (one
@@ -59,16 +68,21 @@ You get one continuous, editable document — whether it is 2 KB or 2 GB.
   mapping is released first on Windows).
 - **Encoding-aware** — auto-detects UTF-8, UTF-16LE/BE and GB18030 (GBK
   included), and saves back in the original encoding without transcoding.
-  Built for Chinese text files that other editors garble.
+  Need a different encoding? Save-as can convert to UTF-8, GB18030 or
+  UTF-16LE. Built for Chinese text files that other editors garble.
 - **Fast find** — `Ctrl+F` popup, background byte-level search with
   progress and cancellation, hit highlighting and k/N jump navigation.
 - **Multi-tab** — opening a file adds a tab instead of replacing the
   current one; same-file deduplication, unsaved dot, close confirmation,
   `Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`, new empty tab with save-as.
-- **SQL syntax highlighting** — `.sql`/`.ddl`/`.dml` files get keyword/string/number/comment coloring (visible lines only, huge files stay fast), and TxtLens appears in the Open With menu for them.
-- **Markdown preview** — `.md` files open in a rendered preview
-  automatically (`Ctrl+Shift+V` toggles back to editing): headings, lists,
-  quotes, code blocks, tables and links. Oversized files stay in edit mode.
+- **Syntax highlighting** — SQL, JSON, XML, YAML, Rust and Python get
+  keyword/string/number/comment coloring (visible lines only, huge files
+  stay fast).
+- **Markdown edit / split / preview** — `.md` files open in a rendered
+  preview automatically, with an IDEA-style mode switch in the tab bar:
+  edit, split (live preview beside your text, scroll-synced) or preview.
+  `Ctrl+Shift+V` cycles the modes. Headings, lists, quotes, code blocks,
+  tables and links render; oversized files stay in edit mode.
 - **Native, razor-sharp text (GPUI, since 0.4.0)** — the Windows build
   renders with GPUI on the OS font engine (DirectWrite on Windows,
   CoreText on macOS), the same engine as Notepad: no more blurry,
@@ -76,7 +90,7 @@ You get one continuous, editable document — whether it is 2 KB or 2 GB.
 - **Clean, Apple-inspired UI** — hairline separators, capsule tabs, card
   dialogs, dark mode following the system, and a friendly empty-state page
   with Open / New entry points. No demo data, no clutter.
-- **Windows integration** — registers in "Open with" for 22 text extensions
+- **Windows integration** — registers in "Open with" for 25 text extensions
   without stealing your defaults; in-app update check that shows the
   version and release notes and downloads the installer for you (never
   installs silently).
@@ -87,10 +101,12 @@ You get one continuous, editable document — whether it is 2 KB or 2 GB.
 - **Customizable shortcuts & persisted settings** — Help → Shortcuts to
   rebind keys (conflict detection included); dark mode, font size and line
   numbers are remembered across launches.
-- **Cross-platform** — one Rust codebase for Windows, macOS and Linux.
+- **Cross-platform** — one Rust codebase: Windows is the official GPUI
+  build, macOS has an experimental GPUI build, Linux currently uses the
+  egui build.
 
-Deliberate non-goals: syntax highlighting, plugins, project trees, settings
-centers, cloud sync. Simplicity is the point.
+Deliberate non-goals: plugins, project trees, settings centers, cloud
+sync. Simplicity is the point.
 
 ## Performance
 
@@ -116,8 +132,6 @@ Chinese lines, extra-long lines); `bench.py` times the CLI `info` and
 
 ## Screenshots
 
-![TxtLens — huge log with find popup](docs/assets/screenshot-log.png)
-
 ![TxtLens — Markdown preview](docs/assets/screenshot-markdown.png)
 
 ![TxtLens — empty state](docs/assets/screenshot-empty.png)
@@ -137,7 +151,7 @@ Chinese lines, extra-long lines); `bench.py` times the CLI `info` and
 | `Ctrl+Shift+T` | Toggle log tailing |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select all / copy / cut / paste |
-| `Ctrl+Shift+V` | Toggle Markdown preview |
+| `Ctrl+Shift+V` | Cycle Markdown edit / split / preview |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 
 On macOS, use `Cmd` instead of `Ctrl`. All shortcuts are customizable via Help → Shortcuts.
@@ -165,11 +179,11 @@ Windows installer is built with NSIS from `packaging/windows/txtlens.nsi`
 crates/
   txtlens-core/   # mmap document, encoding detection, sparse line index,
                   # piece-table editing, byte-level search — zero platform code
-  txtlens-gpui/   # GPUI GUI (official since 0.4.0): native DirectWrite/
-                  # CoreText text, virtual scrolling, tabs, find popup,
-                  # Markdown preview, update check
-  txtlens-app/    # legacy egui/eframe GUI, kept for macOS/Linux until
-                  # GPUI is verified on real devices there
+  txtlens-gpui/   # GPUI GUI: official on Windows since 0.4.0, experimental
+                  # on macOS since 0.5.0; native DirectWrite/CoreText text,
+                  # virtual scrolling, tabs, find popup, Markdown modes
+  txtlens-app/    # legacy egui/eframe GUI, still the Linux build and a
+                  # macOS fallback until GPUI is verified on real Macs
 ```
 
 The core crate never reads a whole large file into a `String`/`Vec`;
@@ -183,9 +197,28 @@ thin app layer.
       crisper fonts — shipped as the official Windows build in 0.4.0
 - [x] Recent files on the empty-state page
 - [x] Persist settings (theme, font size, line numbers)
-- [ ] Verify GPUI on real macOS/Linux devices and switch those builds too
+- [ ] Verify GPUI on a real Mac and promote it from experimental; then
+      bring GPUI to Linux
 - [ ] Segmented rendering for single lines with millions of characters
 - [ ] Signed Windows installer / notarized macOS builds
+
+## FAQ
+
+**SmartScreen blocks the installer.** It is not code-signed yet. Choose
+**More info → Run anyway**; the installer is per-user and needs no admin.
+
+**My GBK file shows garbled text in other editors.** TxtLens auto-detects
+GB18030 (including GBK) and saves back in the original encoding. To convert,
+use Save As and pick UTF-8, GB18030 or UTF-16LE.
+
+**Can I actually edit a huge file, or is it read-only?** You can edit it.
+The file is memory-mapped and edits go through a piece table, so a
+multi-hundred-MB log stays one continuous, editable document.
+
+**How do I install on macOS?** Grab the macOS build from
+[GitHub Releases](https://github.com/w0520yb-cyber/txtlens/releases)
+(experimental GPUI build; an egui fallback is also provided). It is not
+notarized yet, so right-click the app and choose **Open** the first time.
 
 ## Contributing
 
@@ -198,3 +231,7 @@ state, per [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ## License
 
 [MIT](LICENSE) © TxtLens Contributors
+
+If TxtLens saves you from a frozen Notepad, a ⭐ on GitHub helps other
+people find it — and if it breaks on your file, an Issue with a (sanitized)
+sample is the fastest way to get it fixed.

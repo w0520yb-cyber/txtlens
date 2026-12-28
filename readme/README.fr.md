@@ -63,6 +63,7 @@ modifiable — qu'il fasse 2 Ko ou 2 Go.
   (fichier temporaire + renommage ; sous Windows le mappage est libéré avant).
 - **Respectueux des encodages** — détecte UTF-8, UTF-16LE/BE et GB18030
   (GBK inclus) et enregistre dans l'encodage d'origine sans transcodage.
+  « Enregistrer sous » peut aussi convertir en UTF-8, GB18030 ou UTF-16LE.
   Conçu pour les fichiers texte chinois que d'autres éditeurs abîment.
 - **Recherche rapide** — fenêtre `Ctrl+F`, recherche en arrière-plan au
   niveau octet avec progression et annulation, surlignage des occurrences
@@ -71,21 +72,27 @@ modifiable — qu'il fasse 2 Ko ou 2 Go.
   le fichier courant ; déduplication du même fichier, point « non
   enregistré », confirmation de fermeture, `Ctrl+W` / `Ctrl+Tab` /
   `Ctrl+1..9`, nouvel onglet vide avec « enregistrer sous ».
-- **Aperçu Markdown** — les fichiers `.md` s'ouvrent en aperçu rendu
-  automatiquement (`Ctrl+Shift+V` revient à l'édition) : titres, listes,
+- **Coloration syntaxique** — SQL, JSON, XML, YAML, Rust et Python :
+  mots-clés, chaînes, nombres et commentaires colorés (lignes visibles
+  uniquement).
+- **Markdown : édition / partagé / aperçu** — les fichiers `.md` s'ouvrent
+  en aperçu rendu automatiquement, avec un sélecteur de mode dans la barre
+  d'onglets : édition, partagé (aperçu en direct, défilement synchronisé)
+  ou aperçu (`Ctrl+Shift+V` fait défiler les modes) : titres, listes,
   citations, blocs de code, tableaux et liens. Les fichiers énormes restent
   en mode édition.
 - **Interface épurée inspirée d'Apple** — séparateurs fins, onglets capsule,
   dialogues en carte, mode sombre suivant le système, page d'état vide avec
   accès Ouvrir / Nouveau. Pas de données de démo, pas de désordre.
-- **Intégration Windows** — s'enregistre dans « Ouvrir avec » pour 22
+- **Intégration Windows** — s'enregistre dans « Ouvrir avec » pour 25
   extensions texte sans voler vos programmes par défaut ; vérification de
   mise à jour intégrée qui affiche la version et les notes et télécharge
   l'installeur (jamais d'installation silencieuse).
-- **Multiplateforme** — une seule base de code Rust pour Windows, macOS et
-  Linux.
+- **Multiplateforme** — une seule base de code Rust : Windows est la
+  version officielle GPUI, macOS a une version GPUI expérimentale, Linux
+  utilise pour l'instant la version egui.
 
-Non-objectifs assumés : coloration syntaxique, extensions, arborescence de
+Non-objectifs assumés : extensions, arborescence de
 projet, centre de réglages, synchronisation cloud. La simplicité est le but.
 
 ## Performances

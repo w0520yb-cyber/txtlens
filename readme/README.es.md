@@ -62,6 +62,7 @@ piece table. Obtienes un único documento continuo y editable, tenga 2 KB o
   (archivo temporal + renombrado; en Windows el mapeo se libera antes).
 - **Consciente de la codificación** — detecta UTF-8, UTF-16LE/BE y GB18030
   (incluido GBK) y guarda en la codificación original sin transcodificar.
+  "Guardar como" también puede convertir a UTF-8, GB18030 o UTF-16LE.
   Pensado para archivos de texto en chino que otros editores destrozan.
 - **Búsqueda rápida** — ventana emergente con `Ctrl+F`, búsqueda en segundo
   plano a nivel de byte con progreso y cancelación, resaltado de
@@ -70,22 +71,28 @@ piece table. Obtienes un único documento continuo y editable, tenga 2 KB o
   reemplazar la actual; deduplicación del mismo archivo, punto de cambios
   sin guardar, confirmación al cerrar, `Ctrl+W` / `Ctrl+Tab` /
   `Ctrl+1..9`, pestaña nueva vacía con "guardar como".
-- **Vista previa Markdown** — los archivos `.md` se abren renderizados
-  automáticamente (`Ctrl+Shift+V` vuelve a la edición): títulos, listas,
-  citas, bloques de código, tablas y enlaces. Los archivos enormes se
-  quedan en modo edición.
+- **Resaltado de sintaxis** — SQL, JSON, XML, YAML, Rust y Python con
+  colores para palabras clave, cadenas, números y comentarios (solo las
+  líneas visibles).
+- **Markdown: edición / dividido / vista previa** — los archivos `.md` se
+  abren renderizados automáticamente, con un selector de modo en la barra
+  de pestañas: edición, dividido (vista previa en vivo con desplazamiento
+  sincronizado) o vista previa (`Ctrl+Shift+V` alterna entre modos):
+  títulos, listas, citas, bloques de código, tablas y enlaces. Los archivos
+  enormes se quedan en modo edición.
 - **Interfaz limpia estilo Apple** — separadores finos, pestañas en cápsula,
   diálogos en tarjeta, modo oscuro que sigue al sistema y una página de
   estado vacío con accesos de Abrir / Nuevo. Sin datos de demostración ni
   desorden.
-- **Integración con Windows** — se registra en "Abrir con" para 22
+- **Integración con Windows** — se registra en "Abrir con" para 25
   extensiones de texto sin robar tus programas predeterminados; comprobación
   de actualizaciones dentro de la app que muestra la versión y las notas y
   descarga el instalador (nunca instala en silencio).
-- **Multiplataforma** — una sola base de código Rust para Windows, macOS y
-  Linux.
+- **Multiplataforma** — una sola base de código Rust: Windows es la
+  versión oficial con GPUI, macOS tiene una versión experimental con GPUI
+  y Linux usa por ahora la versión egui.
 
-No-objetivos deliberados: resaltado de sintaxis, complementos, árboles de
+No-objetivos deliberados: complementos, árboles de
 proyecto, centros de configuración, sincronización en la nube. La simplicidad
 es el objetivo.
 
