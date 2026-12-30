@@ -332,6 +332,17 @@ fn md_max_scroll(blocks: &[markdown::Block], width: f64, viewport_h: f64) -> f64
     (md_content_height(blocks, width) - viewport_h).max(0.0)
 }
 
+/// Proportional split-scroll mapping: where the other pane should sit
+/// given this pane's scroll offset. Pure and one-directional — callers
+/// assign the result directly without emitting a scroll event, so sync
+/// can never echo back and oscillate.
+fn proportional_scroll(source: f64, source_max: f64, target_max: f64) -> f64 {
+    if source_max <= 0.0 || target_max <= 0.0 {
+        return 0.0;
+    }
+    (source / source_max).clamp(0.0, 1.0) * target_max
+}
+
 actions!(
     txtlens,
     [
@@ -715,6 +726,7 @@ impl Editor {
         self.marked = None;
         if self.md_mode.shows_preview() {
             self.rebuild_md();
+            self.sync_md_scroll_from_editor();
         }
     }
     fn switch_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -970,6 +982,7 @@ impl Editor {
     }
 
     fn ensure_visible(&mut self, line: usize) {
+        let prev_scroll_y = self.scroll_y;
         // Horizontal follow for long lines.
         let caret_x = self.head.1 as f32 * self.char_w;
         let view_w = (self.viewport_w - self.gutter_width() - 40.0).max(100.0);
@@ -986,6 +999,11 @@ impl Editor {
             self.scroll_y = bottom - self.viewport_h as f64;
         }
         self.clamp_scroll();
+        if self.scroll_y != prev_scroll_y {
+            // Caret-driven scrolling (keys, PageUp/Down, find jump,
+            // selection drag) keeps the split preview in step.
+            self.sync_md_scroll_from_editor();
+        }
     }
 
     fn selection(&self) -> (Pos, Pos) {
@@ -1701,25 +1719,15 @@ impl Editor {
         if self.md_mode != MdMode::Split {
             return;
         }
-        let max_ed = self.max_scroll();
-        let ratio = if max_ed > 0.0 {
-            self.scroll_y / max_ed
-        } else {
-            0.0
-        };
-        self.md_scroll = ratio.clamp(0.0, 1.0) * self.md_max_scroll();
+        self.md_scroll =
+            proportional_scroll(self.scroll_y, self.max_scroll(), self.md_max_scroll());
     }
     fn sync_editor_scroll_from_md(&mut self) {
         if self.md_mode != MdMode::Split {
             return;
         }
-        let max_md = self.md_max_scroll();
-        let ratio = if max_md > 0.0 {
-            self.md_scroll / max_md
-        } else {
-            0.0
-        };
-        self.scroll_y = ratio.clamp(0.0, 1.0) * self.max_scroll();
+        self.scroll_y =
+            proportional_scroll(self.md_scroll, self.md_max_scroll(), self.max_scroll());
     }
     fn toggle_tail(&mut self, _: &ToggleTail, _w: &mut Window, cx: &mut Context<Self>) {
         self.tail = !self.tail;
@@ -1737,6 +1745,7 @@ impl Editor {
     }
     fn scroll_to_bottom(&mut self) {
         self.scroll_y = self.max_scroll();
+        self.sync_md_scroll_from_editor();
     }
     fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.settings.font_size = (self.settings.font_size + delta).clamp(12.0, 24.0);
@@ -2100,6 +2109,8 @@ impl Editor {
         let frac =
             ((f32::from(position.y) - EDITOR_TOP - self.scrollbar_grab) / track).clamp(0.0, 1.0);
         self.scroll_y = self.max_scroll() * frac as f64;
+        // Split mode: preview follows scrollbar drags too, not just wheel.
+        self.sync_md_scroll_from_editor();
     }
 
     /// Window-level move: follows the drag even outside the editor/window.
@@ -4529,10 +4540,28 @@ fn main() {
 mod tests {
     use super::{
         close_menu_on_outside_click, escape_outcome, hover_element_id, md_content_height,
-        md_max_scroll, mod_key, mono_font, next_drag_mode, shortcut_hint, toggle_menu, ui_font,
-        DragMode, EscapeOutcome, MdMode,
+        md_max_scroll, mod_key, mono_font, next_drag_mode, proportional_scroll, shortcut_hint,
+        toggle_menu, ui_font, DragMode, EscapeOutcome, MdMode,
     };
     use crate::markdown::{Block, Inline};
+
+    #[test]
+    fn split_scroll_sync_is_proportional_and_clamped() {
+        // Editor halfway -> preview halfway (both directions).
+        assert_eq!(proportional_scroll(500.0, 1000.0, 2000.0), 1000.0);
+        assert_eq!(proportional_scroll(1000.0, 2000.0, 1000.0), 500.0);
+        // Ends and overscroll clamp to the target range.
+        assert_eq!(proportional_scroll(0.0, 1000.0, 2000.0), 0.0);
+        assert_eq!(proportional_scroll(1500.0, 1000.0, 2000.0), 2000.0);
+        assert_eq!(proportional_scroll(-10.0, 1000.0, 2000.0), 0.0);
+        // Content that fits (zero range on either side) never scrolls.
+        assert_eq!(proportional_scroll(100.0, 0.0, 2000.0), 0.0);
+        assert_eq!(proportional_scroll(100.0, 1000.0, 0.0), 0.0);
+        // Round-trip is stable: syncing back lands where it started,
+        // so a sync cannot echo into oscillation.
+        let md = proportional_scroll(333.0, 1000.0, 777.0);
+        assert!((proportional_scroll(md, 777.0, 1000.0) - 333.0).abs() < 1e-9);
+    }
 
     #[test]
     fn menu_outside_click_closes_and_other_title_still_switches() {
